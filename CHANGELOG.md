@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 - unreleased
+## 0.4.0 - 2026-12-05
 
 ### Policy shadow mode
 
@@ -88,7 +88,7 @@
   migrated on open; their existing rows are reported as `unchained_rows`.
 - `AuditEvent` gains read-only `prev_hash` and `row_hash` fields.
 
-## 0.3.0 - unreleased
+## 0.3.0 - 2026-11-27
 
 Changes from an integration review by a production multi-tenant agent platform
 (LangGraph, FastAPI, Postgres). Each item removes a workaround that integration needed.
