@@ -28,6 +28,7 @@ from .hitl import (
     WebhookApprover,
     create_approval_router,
 )
+from .limiter import CallLimiter, LimitHit
 from .mcp import RequestMeta, TaskRegistry
 from .models import (
     AuditDecision,
@@ -66,6 +67,7 @@ __all__ = [
     "AuditPage",
     "AutoApprover",
     "CallContext",
+    "CallLimiter",
     "CLIApprover",
     "CallVerdict",
     "CallbackApprover",
@@ -73,6 +75,7 @@ __all__ = [
     "MemoryApprovalStore",
     "DualHttpProxy",
     "HttpProxy",
+    "LimitHit",
     "MessageInterceptor",
     "PolicyAction",
     "PolicyDecision",

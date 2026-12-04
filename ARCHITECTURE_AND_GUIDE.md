@@ -96,7 +96,8 @@ clean):
 | Module | Role |
 | --- | --- |
 | `config.py` | Pydantic models for `sentinel.yaml`. Unknown keys are errors. `${VAR}` expansion. Validates regexes and inheritance cycles at load time. |
-| `policy.py` | `PolicyEngine`: flattens inheritance, decides allow / deny / require_approval for tools, methods and skills. |
+| `policy.py` | `PolicyEngine`: flattens inheritance, decides allow / deny / require_approval for tools, methods and skills, and resolves each tool's rate and loop limits. |
+| `limiter.py` | `CallLimiter`: sliding-window rate limits and runaway-loop detection, keyed by tenant, session and agent. In memory, thread-safe. |
 | `scanner.py` | `Scanner`: redaction detectors and prompt-injection heuristics. Pure functions, no I/O. |
 | `hitl.py` | `ApprovalGate` (does this call need a human?), approvers (CLI, webhook, API, callback, auto), `ApprovalBroker` (waiting and deciding), router factory. |
 | `approvals.py` | `ApprovalRequest`/`ApprovalResponse` models and the `ApprovalStore` protocol with memory and SQLite stores. |
@@ -238,6 +239,47 @@ tool it can't call. That saves tokens and gives the model one less thing to try.
 `Sentinel.needs_approval(agent, tool, args)` says whether a call would wait for a human.
 It returns `None` when the call would be denied anyway. To see each agent's effective
 rules, run `mcp-rbac-gateway check-policy sentinel.yaml -t delete_file`.
+
+#### Rate limits and runaway-loop detection
+
+**Files:** `config.py`, `policy.py`, `limiter.py`.
+
+Policy says *whether* an agent may call a tool. Two optional limits say *how often*:
+
+```yaml
+agents:
+  researcher:
+    rate_limit: 20/minute                 # per tool
+    max_consecutive_identical_calls: 3
+    arguments:
+      run_sql:
+        rate_limit: 5/minute              # override for matching tools
+```
+
+`PolicyEngine.call_limits(agent, tool)` resolves the limits for one tool: the first
+`arguments.<tool-glob>` entry that matches and sets a limit wins, otherwise the agent-level
+value applies, and the nearest agent in the `inherits` chain wins. `unlimited` and `0`
+switch a limit off. The result is cached per (policy, tool).
+
+`CallLimiter.check()` then enforces them, under one lock and without awaiting, so
+concurrent coroutines and sync worker threads see consistent counts:
+
+- **Rate.** A sliding log of call times per `(tenant_id, session_id, agent_id, tool)`. Old
+  entries are dropped as the window moves. When the window is full, the call is refused with
+  `BLOCKED_RATE_LIMIT` and `retry_after_seconds` (time until the oldest entry expires).
+- **Loop.** Per `(tenant_id, session_id)`, or `(tenant_id, agent_id)` when there is no
+  session, the SHA-256 fingerprint of the last call (tool + canonical JSON of the raw
+  arguments) and its repeat count. A call that would push the count past the limit is
+  refused with `BLOCKED_LOOP`.
+
+A refused call is never counted, so an agent that waits gets its budget back on schedule.
+`Sentinel.check_call` runs the limiter after the policy and input-injection checks and before
+approval, so a policy denial costs nothing. Both maps are LRU-bounded (100,000 keys each),
+and `limiter.reset(tenant_id=..., session_id=...)` frees a finished session early.
+
+The trade-off is that the state is per process: behind a load balancer, each replica counts
+its own traffic. That is enough to stop a runaway agent, which is the goal; a shared quota
+would need an external store such as Redis.
 
 ### 2.2 The reverse proxy: stdio, Streamable HTTP and stateless HTTP
 
@@ -699,6 +741,7 @@ drive the apps in process through `httpx.ASGITransport`.
 | **RBAC policy edge cases** | `test_policy.py` (14), `test_policy_helpers.py` (6), `test_methods_policy.py` (7) | Default deny, deny beats allow, deny wins along the inheritance chain, unknown agents fall back to `default_agent`, argument regexes (`fullmatch` vs `search`), every constraint kind, non-string arguments matched as JSON, inherited constraints, tool filtering, method and skill globs, `visible_tools`, `needs_approval` returning `None` for calls that would be blocked, and the `check-policy` output. |
 | **Prompt injection and PII redaction** | `test_scanner.py` (30), `test_denials.py` (6) | Each built-in secret detector, PII detection with Luhn-checked cards, custom patterns, nested payloads and sensitive keys, idempotent redaction, injection detection, no false positives on plain text, that excerpts never contain the secret, invisible-character stripping, and that `ToolDenial.to_text()` never contains the injected payload. |
 | **Core gateway and `@guard`** | `test_gateway.py` (20), `test_sync_api.py` (6), `test_context.py` (7) | Allow, policy block, approval and human denial flows. Guarded async and sync functions (including inside a running loop and via `to_thread`), that the function receives redacted arguments, error recording, concurrency, and that request context lands on every row kind without leaking between tasks. |
+| **Rate limits and loop detection** | `test_limits.py` (48) | Rate-limit parsing and strict config validation, limit keys lifted out of `arguments`, resolution through globs and inheritance, sliding-window resets and retry-after, refused calls costing nothing, separate counts per tool, session, agent and tenant, loop tripping at exactly N and resetting on a different call, canonical argument order, LRU bound and reset, `ToolDenial` hints, audit rows and summaries, the proxy using its session id, and exact admission counts under 50 concurrent coroutines and 16 threads. |
 | **Async HITL approvals** | `test_hitl.py` (12), `test_durable_approvals.py` (14) | Approval reasons from every source, CLI and webhook approvers, timeout fails closed, first-writer-wins under concurrency, approval from a second `Sentinel` sharing the SQLite file, restart while pending, double approve gives `409`, timeout recorded as `approval_timeout`, and the `wait=False` → `resume_call` round trip for approve and deny. |
 | **Audit trail and APIs** | `test_audit.py` (4), `test_audit_api.py` (10), `test_batched_audit.py` (5) | Recording, truncation, summary, concurrent WAL reads, filters by tenant, session and request, keyset pagination that stays stable during writes, a forced tenant scope that ignores a conflicting parameter, host auth on both routers, migration of a 0.2.0 database, refusal of a newer schema, and that the batched writer flushes on read and close and never drops rows. |
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |

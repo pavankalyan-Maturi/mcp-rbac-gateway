@@ -37,6 +37,11 @@ class AuditDecision(str, Enum):
     PENDING_APPROVAL = "pending_approval"
     """Approval was requested. Audit rows with this decision record the request;
     a verdict with it comes from ``check_call(..., wait=False)``."""
+    BLOCKED_RATE_LIMIT = "blocked_rate_limit"
+    """The agent used up its ``rate_limit`` for this tool. Retryable later."""
+    BLOCKED_LOOP = "blocked_loop"
+    """The call repeated the previous one more than ``max_consecutive_identical_calls``
+    times in a row (a runaway loop). Not retryable."""
 
     @property
     def is_block(self) -> bool:
@@ -45,6 +50,8 @@ class AuditDecision(str, Enum):
             AuditDecision.BLOCKED_INJECTION,
             AuditDecision.DENIED_BY_HUMAN,
             AuditDecision.APPROVAL_TIMEOUT,
+            AuditDecision.BLOCKED_RATE_LIMIT,
+            AuditDecision.BLOCKED_LOOP,
         }
 
 
@@ -96,6 +103,9 @@ class CallVerdict(BaseModel):
     approval_id: str | None = Field(
         default=None, description="Id of the approval request, when one was made."
     )
+    retry_after_seconds: float | None = Field(
+        default=None, description="For blocked_rate_limit: seconds until a retry can succeed."
+    )
 
     @property
     def allowed(self) -> bool:
@@ -135,6 +145,18 @@ _HINTS: dict[AuditDecision, tuple[bool, str]] = {
         "The call is waiting for human approval. Do not retry it; tell the user it is "
         "awaiting approval.",
     ),
+    AuditDecision.BLOCKED_RATE_LIMIT: (
+        True,
+        "You have called this tool too often. Wait at least retry_after_seconds before "
+        "calling it again, and do not retry in a tight loop; continue with other work "
+        "meanwhile.",
+    ),
+    AuditDecision.BLOCKED_LOOP: (
+        False,
+        "You have made this exact call (same tool, same arguments) too many times in a row, "
+        "which looks like a runaway loop. Do not repeat it. Change your approach, or stop and "
+        "report what you were trying to do.",
+    ),
 }
 
 
@@ -154,6 +176,7 @@ class ToolDenial(BaseModel):
     hint: str
     request_id: str | None = None
     approval_id: str | None = None
+    retry_after_seconds: float | None = None
 
     @classmethod
     def build(
@@ -164,6 +187,7 @@ class ToolDenial(BaseModel):
         *,
         request_id: str | None = None,
         approval_id: str | None = None,
+        retry_after_seconds: float | None = None,
     ) -> ToolDenial:
         retryable, hint = _HINTS.get(decision, (False, "Do not retry this call."))
         return cls(
@@ -174,6 +198,9 @@ class ToolDenial(BaseModel):
             hint=hint,
             request_id=request_id,
             approval_id=approval_id,
+            retry_after_seconds=(
+                round(retry_after_seconds, 3) if retry_after_seconds is not None else None
+            ),
         )
 
     def to_text(self) -> str:
@@ -185,6 +212,8 @@ class ToolDenial(BaseModel):
             f"reason: {self.reason}",
             f"hint: {self.hint}",
         ]
+        if self.retry_after_seconds is not None:
+            lines.append(f"retry_after_seconds: {self.retry_after_seconds:g}")
         if self.approval_id:
             lines.append(f"approval_id: {self.approval_id}")
         return "\n".join(lines)

@@ -4,7 +4,8 @@ Both transports (the MCP proxy and the Python decorator) go through the same
 two calls, so a rule behaves identically no matter how a tool is reached:
 
 1. :meth:`Sentinel.check_call` - before the tool runs:
-   policy -> input redaction -> (optional) input injection scan -> approval.
+   policy -> input redaction -> (optional) input injection scan ->
+   rate/loop limits -> approval.
 2. :meth:`Sentinel.check_result` - after the tool returns:
    output redaction -> prompt-injection scoring.
 
@@ -35,6 +36,7 @@ from .hitl import (
     approver_from_config,
     store_from_config,
 )
+from .limiter import CallLimiter
 from .mcp import RequestMeta, TaskRegistry, param_header_map
 from .models import AuditDecision, CallVerdict, Finding, PolicyAction, ScanResult, ToolDenial
 from .policy import PolicyEngine
@@ -96,6 +98,7 @@ class ToolBlockedError(PermissionError):
             self.reason,
             request_id=request_id,
             approval_id=self.verdict.approval_id if self.verdict else None,
+            retry_after_seconds=self.verdict.retry_after_seconds if self.verdict else None,
         )
 
 
@@ -142,6 +145,7 @@ class Sentinel:
         self.tool_annotations: dict[str, dict[str, Any]] = {}
         self.tool_param_headers: dict[str, dict[str, tuple[str, ...]]] = {}
         self.tasks = TaskRegistry(default_ttl=self.config.tasks.ttl_seconds)
+        self.limiter = CallLimiter(self.policy)
 
     @classmethod
     def from_yaml(cls, path: str | os.PathLike[str], **kwargs: Any) -> Sentinel:
@@ -211,6 +215,11 @@ class Sentinel:
         if self.config.scanner.scan_inputs_for_injection and inj.action == "block":
             if self.scanner.is_injection(self.scanner.scan_input(raw_args).injection_score):
                 return None
+        ctx = current_call_context() or CallContext()
+        if self.limiter.check(
+            agent, tool, raw_args, tenant_id=ctx.tenant_id, session_id=ctx.session_id, consume=False
+        ):
+            return None
         return self.gate.approval_reason(tool, raw_args, decision, self.tool_annotations.get(tool))
 
     @staticmethod
@@ -276,6 +285,21 @@ class Sentinel:
                 reason=f"possible prompt injection in arguments (score {scan.injection_score:.2f})",
                 arguments=safe_args,
                 findings=findings,
+            )
+
+        limit_ctx = context or current_call_context() or CallContext()
+        hit = self.limiter.check(
+            agent, tool, raw_args, tenant_id=limit_ctx.tenant_id, session_id=limit_ctx.session_id
+        )
+        if hit is not None:
+            return CallVerdict(
+                agent_id=agent,
+                tool=tool,
+                decision=hit.decision,
+                reason=hit.reason,
+                arguments=safe_args,
+                findings=findings,
+                retry_after_seconds=hit.retry_after_seconds,
             )
 
         reason = self.gate.approval_reason(

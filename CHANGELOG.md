@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 - unreleased
+
+### Per-agent rate limiting and runaway-loop detection
+
+- New optional `rate_limit` (`"20/minute"`, `"100/hour"`, `"5/10s"`) and
+  `max_consecutive_identical_calls` under `agents.<name>`, and the same two keys under
+  `agents.<name>.arguments.<tool-glob>` to override them for matching tools (`unlimited` /
+  `0` switch a limit off). Validated strictly at load time.
+- Rate limits are sliding windows counted per (tenant, session, agent, tool). Loop
+  detection compares each call with the previous one of the same session (or agent, when
+  there is no session) by tool and canonical JSON arguments.
+- New audit decisions `blocked_rate_limit` (retryable, with `retry_after_seconds` on
+  `CallVerdict` and `ToolDenial`) and `blocked_loop` (not retryable). Both count as blocks
+  in `report`, `summary()` and `query(blocked_only=True)`. No schema change: `decision` is
+  a text column. A 0.3 library reading a database that holds these rows will not know
+  the new values.
+- New `CallLimiter` (`sentinel.limiter`) and `PolicyEngine.call_limits()`.
+- `rate_limit` or `max_consecutive_identical_calls` with a scalar value inside
+  `arguments.<tool-glob>` is now a limit, not an argument name. A mapping there is still an
+  argument constraint, so existing configs keep their meaning.
+
 ## 0.3.0 - unreleased
 
 Changes from an integration review by a production multi-tenant agent platform
