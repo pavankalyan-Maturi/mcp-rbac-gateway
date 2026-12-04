@@ -64,7 +64,7 @@ def test_keyset_pagination_is_stable_under_writes(log: AuditLog) -> None:
 
 
 def test_schema_version_is_set(log: AuditLog) -> None:
-    assert log.schema_version == SCHEMA_VERSION == 3
+    assert log.schema_version == SCHEMA_VERSION == 4
 
 
 V020_SCHEMA = """
