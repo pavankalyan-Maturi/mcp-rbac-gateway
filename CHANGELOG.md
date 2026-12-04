@@ -21,6 +21,21 @@
   `arguments.<tool-glob>` is now a limit, not an argument name. A mapping there is still an
   argument constraint, so existing configs keep their meaning.
 
+### Pluggable injection classifier
+
+- New runtime-checkable `InjectionClassifier` protocol (`async def classify(self, text)
+  -> float`) and `CallableClassifier` adapter for a plain async function. Pass either as
+  `Sentinel(..., classifier=...)` or `Scanner(..., classifier=...)`. No new dependencies.
+- Gray-zone escalation: heuristic scores in `[classifier_min_score, threshold)` (always,
+  when `classifier_min_score` is `0.0`) are sent to the classifier, and the scores are
+  combined with `classifier_combine: max | noisy_or`. New config:
+  `scanner.prompt_injection.classifier_min_score` (0.30), `classifier_combine` (`max`),
+  `classifier_timeout_seconds` (5.0), `classifier_on_error: block | warn` (`block`).
+- Classifier errors, timeouts and invalid scores fail closed by default and are recorded
+  as a `classifier_error` finding.
+- New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
+  `run_sync`; the proxies and `Sentinel.call` use the async form.
+
 ## 0.3.0 - unreleased
 
 Changes from an integration review by a production multi-tenant agent platform

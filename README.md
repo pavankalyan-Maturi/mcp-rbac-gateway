@@ -301,6 +301,10 @@ from the environment.
 | `scanner.output_detectors` | all | Detectors applied to results. |
 | `scanner.custom_patterns` | `[]` | `{name, pattern, replacement?}` |
 | `scanner.prompt_injection` | `block @ 0.7` | `enabled`, `action: warn\|block`, `threshold`, `extra_patterns`. |
+| `scanner.prompt_injection.classifier_min_score` | `0.30` | With a classifier plugged in, heuristic scores in `[classifier_min_score, threshold)` go to it. `0.0` sends everything. |
+| `scanner.prompt_injection.classifier_combine` | `max` | `max` or `noisy_or` (`1 − (1 − h)(1 − c)`). |
+| `scanner.prompt_injection.classifier_timeout_seconds` | `5.0` | Longest one classifier call may take. |
+| `scanner.prompt_injection.classifier_on_error` | `block` | On a classifier error or timeout: `block` fails closed, `warn` keeps the heuristic score. |
 | `scanner.scan_inputs_for_injection` | `false` | Also score arguments for injection. |
 | `scanner.strip_invisible` | `true` | Strip zero-width and Unicode tag characters from results. |
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
@@ -510,6 +514,50 @@ With `action: block` (the default) and a score at or above `threshold` (default 
 result is **withheld**. The agent gets an `isError` result that explains why, and the
 audit row records `blocked_injection`. With `action: warn`, the result goes through and
 the score is logged.
+
+### Plugging in your own injection classifier
+
+The heuristics are fast but only know known phrasings. For the gray zone, where they are
+suspicious but not sure, you can plug in your own model: a local ONNX or DeBERTa
+classifier, an LLM-as-a-judge call, or anything else with this method:
+
+```python
+from mcp_rbac_gateway import InjectionClassifier, Sentinel
+
+class Judge:  # satisfies the InjectionClassifier protocol
+    async def classify(self, text: str) -> float:
+        return await my_model.score(text)  # probability of injection, 0.0 to 1.0
+
+gateway = Sentinel.from_yaml("sentinel.yaml", classifier=Judge())
+# or a plain async function: Sentinel(config, classifier=my_async_judge)
+```
+
+```yaml
+scanner:
+  prompt_injection:
+    threshold: 0.7
+    classifier_min_score: 0.30   # escalate heuristic scores in [0.30, 0.70)
+    classifier_combine: max      # or noisy_or
+    classifier_timeout_seconds: 2
+    classifier_on_error: block   # fail closed (default) or warn
+```
+
+- **Clean text never reaches the classifier.** A heuristic score below
+  `classifier_min_score` returns at once, and one at or above `threshold` is already
+  decided. Set `classifier_min_score: 0.0` to send every payload.
+- The classifier sees the payload's strings **after redaction**, joined by newlines, so an
+  external judge never receives the secrets the scanner removed.
+- Its score is combined with the heuristic score (`max`, or `noisy_or` so that two weak
+  signals can add up) and recorded as a `classifier` finding.
+- **Errors fail closed.** If it raises, times out or returns something that is not a
+  number in `[0, 1]`, a `classifier_error` finding is recorded and the payload is scored
+  1.0, so `action: block` withholds it. With `classifier_on_error: warn` the heuristic
+  score stands and a warning is logged.
+- It runs in `check_call()` when `scan_inputs_for_injection` is on, and on every tool and
+  task result. In async code use `await gateway.check_result_async(result)`;
+  `check_result()` is the blocking form. `needs_approval()` and non-tool methods use the
+  heuristics only.
+- The package adds no dependency for this: the model and its runtime are yours.
 
 ## Human-in-the-loop approvals
 
@@ -917,7 +965,8 @@ Both examples run as part of the test suite (`tests/test_examples.py`).
 mcp-rbac-gateway is **defence in depth**, not a sandbox.
 
 - **Detection is heuristic.** The injection scanner catches common attack patterns, not
-  all of them. Pair it with least-privilege policies and approvals for anything destructive.
+  all of them. A plugged-in classifier helps in the gray zone but is a model, not a proof.
+  Pair both with least-privilege policies and approvals for anything destructive.
 - **Redaction is pattern-based.** Add `custom_patterns` for secret formats specific to
   your organisation.
 - **Identity comes from the transport.** With `wrap`, whoever launches the proxy picks

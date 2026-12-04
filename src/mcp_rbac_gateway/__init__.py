@@ -48,7 +48,7 @@ from .proxy import (
     StdioProxy,
     guard,
 )
-from .scanner import Scanner
+from .scanner import CallableClassifier, InjectionClassifier, Scanner
 from .sync import run_sync
 
 __all__ = [
@@ -70,11 +70,13 @@ __all__ = [
     "CallLimiter",
     "CLIApprover",
     "CallVerdict",
+    "CallableClassifier",
     "CallbackApprover",
     "Finding",
     "MemoryApprovalStore",
     "DualHttpProxy",
     "HttpProxy",
+    "InjectionClassifier",
     "LimitHit",
     "MessageInterceptor",
     "PolicyAction",
