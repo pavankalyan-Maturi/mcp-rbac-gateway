@@ -552,6 +552,81 @@ def report(
         out.print(render_report(log, since=window, agent=agent, limit=limit))
 
 
+# ------------------------------------------------------------- verify-audit
+
+
+@app.command("verify-audit")
+def verify_audit(
+    db: Annotated[
+        Path | None, typer.Option(help="Audit database (defaults to audit.path in config).")
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config", "-c", help="sentinel.yaml to read audit.path and signing_key_env from."
+        ),
+    ] = None,
+    key_env: Annotated[
+        str | None,
+        typer.Option(help="Environment variable holding the HMAC key (overrides the config)."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+) -> None:
+    """Verify the audit hash chain (audit.tamper_evident).
+
+    Exits 0 when every chained row verifies, 1 when a row was modified or deleted
+    (the first bad row id is printed), 2 when the database is missing, the key is
+    not set, or no row is chained.
+    """
+    path = db
+    env_name = key_env
+    cfg_path = config or Path("sentinel.yaml")
+    if cfg_path.exists() and (path is None or env_name is None):
+        audit_cfg = _load(cfg_path).audit
+        path = path or Path(audit_cfg.path)
+        env_name = env_name or audit_cfg.signing_key_env
+    elif config is not None:
+        _load(config)  # prints "config file not found" and exits 2
+    path = path or Path(".sentinel/audit.db")
+    if not path.exists():
+        err.print(f"[red]no audit database at {path}[/]")
+        raise typer.Exit(2)
+    key: str | None = None
+    if env_name:
+        key = os.environ.get(env_name)
+        if not key:
+            err.print(f"[red]signing key variable {env_name} is not set[/]")
+            raise typer.Exit(2)
+    with AuditLog(path) as log:
+        result = log.verify_chain(key=key)
+    if as_json:
+        sys.stdout.write(result.model_dump_json(indent=2) + "\n")
+    elif result.ok and result.verified_rows:
+        before = result.unchained_rows
+        note = f", {before:,} written before the chain started" if before else ""
+        out.print(
+            f"[green]audit chain OK[/]: {result.verified_rows:,} row(s) verified{note}"
+            f"\nhead: id {result.head_id} {result.head_hash}",
+            soft_wrap=True,
+        )
+    elif result.ok:
+        err.print(
+            f"[yellow]nothing to verify[/]: {result.total_rows:,} row(s), none chained "
+            "(set audit.tamper_evident: true)"
+        )
+    else:
+        out.print(
+            f"[red]audit chain BROKEN[/] at row id [bold]{result.first_bad_id}[/] "
+            f"({len(result.breaks)} problem(s) shown)"
+        )
+        for b in result.breaks:
+            out.print(f"  id {b.id}: {escape(b.reason)}")
+    if not result.ok:
+        raise typer.Exit(1)
+    if not result.verified_rows:
+        raise typer.Exit(2)
+
+
 # ----------------------------------------------------------------- validate
 
 
@@ -767,6 +842,8 @@ scanner:
 hitl:
   mode: cli                          # cli | webhook | auto_approve | auto_deny
   timeout_seconds: 120
+  # store: postgres                 # memory | sqlite | redis | postgres (shared by replicas)
+  # store_url: ${SENTINEL_DATABASE_URL}
   tools: ["shell_exec"]
   rules:
     - tool: run_sql
@@ -782,6 +859,8 @@ audit:
 
 tasks:
   bind_to_agent: true                # only the creating agent may poll/cancel a task
+  # store: redis                    # share task ownership across replicas ([redis] extra)
+  # store_url: ${SENTINEL_REDIS_URL}
 
 upstream:
   command: ["python", "-m", "my_mcp_server"]

@@ -20,7 +20,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,langgraph]"
+          pip install -e ".[dev,langgraph,redis,postgres]"
       - name: Lint
         run: |
           ruff check src tests examples
@@ -29,3 +29,32 @@ jobs:
         run: mypy src
       - name: Test
         run: pytest -q
+
+  distributed-stores:
+    # The Redis and Postgres store tests again, against real servers.
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      MCP_RBAC_GATEWAY_TEST_REDIS_URL: redis://localhost:6379/0
+      MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,redis,postgres]"
+      - name: Test
+        run: pytest -q tests/test_distributed_stores.py

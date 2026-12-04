@@ -67,6 +67,8 @@ pip install mcp-rbac-gateway
 # extras
 pip install "mcp-rbac-gateway[server]"      # HTTP proxy + approval API (FastAPI, uvicorn)
 pip install "mcp-rbac-gateway[langgraph]"   # LangGraph example deps
+pip install "mcp-rbac-gateway[redis]"       # Redis approval and task stores (redis-py)
+pip install "mcp-rbac-gateway[postgres]"    # Postgres approval store (psycopg 3 + pool)
 ```
 
 
@@ -311,8 +313,9 @@ from the environment.
 | `scanner.scan_inputs_for_injection` | `false` | Also score arguments for injection. |
 | `scanner.strip_invisible` | `true` | Strip zero-width and Unicode tag characters from results. |
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
-| `hitl.store` | `memory` | Where pending approvals live: `memory` (this process) or `sqlite` (survives restarts, shared by every process using the file). |
+| `hitl.store` | `memory` | Where pending approvals live: `memory` (this process), `sqlite` (survives restarts, shared by every process using the file), or `redis` / `postgres` (shared by replicas on any host). |
 | `hitl.store_path` | `audit.path` | SQLite file for `store: sqlite`. |
+| `hitl.store_url` | - | `redis://…` or `postgresql://…` for `store: redis` / `postgres`. Use `${VAR}` for the password. |
 | `hitl.timeout_seconds` | `300` | After this, the call is blocked (`approval_timeout`). |
 | `hitl.tools` | `[]` | Tool globs that always need approval, for every agent. |
 | `hitl.rules` | `[]` | `{tool, when: {arg: regex}, reason}` for approval that depends on arguments. |
@@ -322,8 +325,11 @@ from the environment.
 | `audit.log_arguments` / `log_results` | `true` / `false` | What to store (always after redaction). |
 | `audit.writer` | `sync` | `sync`: one committed transaction per row. `batched`: a bounded queue and a background writer; see [Performance](#performance). |
 | `audit.batch_size` / `flush_interval_ms` / `queue_size` | `100` / `50` / `10000` | Batched writer tuning. A full queue blocks the caller; rows are never dropped. |
+| `audit.tamper_evident` | `false` | Hash-chain every row; check it with `verify-audit`. See [Tamper-evident hash chain](#tamper-evident-hash-chain). |
+| `audit.signing_key_env` | - | Env var holding an HMAC-SHA256 key for the chain. Unset: plain SHA-256. If named but not set, the audit log refuses to start. |
 | `tasks.bind_to_agent` | `true` | Only the agent whose `tools/call` created a task may get, update or cancel it. |
 | `tasks.ttl_seconds` | `3600` | How long the gateway remembers which agent owns a task. |
+| `tasks.store` / `store_url` | `memory` / - | `redis` shares task ownership between replicas, so task requests need no sticky routing. |
 | `upstream.command` / `url` | - | Default upstream for `wrap` / `serve` / `proxy-http`. |
 
 The full annotated example is in [`examples/sentinel.yaml`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/examples/sentinel.yaml), and
@@ -684,9 +690,11 @@ store and your code decides (see [Multi-tenant hosts](#multi-tenant-hosts)).
 table of the audit database (WAL mode). A restart loses nothing, any replica that shares
 the file can list and decide a request, and a waiting call notices the decision by
 polling the store with backoff. Decisions are atomic: of two concurrent approvals,
-exactly one wins and the other gets `409`. For Postgres or Redis, implement the
-five-method `ApprovalStore` protocol (`mcp_rbac_gateway.approvals`); a store may add a
-`wait_for_change` hook (`LISTEN/NOTIFY`, pub/sub) so waiters don't poll. Requests carry
+exactly one wins and the other gets `409`. For replicas on different hosts, use
+`hitl.store: redis` or `hitl.store: postgres` (see [Running several replicas](#running-several-replicas)).
+For anything else, implement the five-method `ApprovalStore` protocol
+(`mcp_rbac_gateway.approvals`); a store may add a `wait_for_change` hook so waiters don't
+poll. Requests carry
 `tenant_id`, `session_id` and `request_id`, so `GET /approvals` can be scoped per tenant
 (`require_scope=`) and an approval links to its audit rows.
 
@@ -755,8 +763,58 @@ created it.
   final state is, and its row is attributed to the original tool.
 - `tasks/update` `inputResponses` are redacted before they reach the server.
 
-The task map lives in memory. Behind several gateway replicas, route on `Mcp-Name` so that
-polls reach the replica that saw the task, or set `bind_to_agent: false`.
+By default the task map lives in memory. Behind several gateway replicas, set
+`tasks.store: redis` (see [Running several replicas](#running-several-replicas)), or route
+on `Mcp-Name` so that polls reach the replica that saw the task.
+
+### Running several replicas
+
+A stateless gateway scales by adding replicas behind a plain load balancer. Two pieces of
+state must then be shared: pending approvals and task ownership.
+
+```bash
+pip install "mcp-rbac-gateway[server,redis]"      # or [server,postgres] for approvals
+```
+
+```yaml
+hitl:
+  mode: api
+  store: redis                              # or: postgres
+  store_url: ${SENTINEL_REDIS_URL}          # postgresql://user:${PGPASSWORD}@db/sentinel
+tasks:
+  store: redis
+  store_url: ${SENTINEL_REDIS_URL}
+```
+
+| Store | Atomic decision | How a waiting call learns of it |
+| --- | --- | --- |
+| `RedisApprovalStore` | A Lua script: only a request still `pending` and unexpired is changed | Redis pub/sub on `{prefix}:approvals` |
+| `PostgresApprovalStore` | `UPDATE … WHERE id = %s AND status = 'pending' AND expires_at > now` | `pg_notify` in the same transaction, `LISTEN` on one connection per event loop |
+| `RedisTaskStore` | One key per task, with a Redis TTL | (no waiting) |
+
+- A decision made on any replica wakes the waiting call at once, not on the next poll. If
+  a message is lost, the waiter still re-reads the store at its poll interval.
+- The Postgres store creates its table (`mcp_rbac_gateway_approvals`) on first use. Pass
+  `create_schema=False` if your migrations own it.
+- Redis keys share the hash tag `{mcp-rbac-gateway}`, so they live in one slot on Redis
+  Cluster. Decided requests are kept for an hour after their deadline, then Redis drops
+  them.
+- The client libraries are imported only when such a store is created; the core install
+  doesn't need them.
+
+In code, pass the stores yourself:
+
+```python
+from mcp_rbac_gateway import (
+    ApprovalBroker, PostgresApprovalStore, RedisTaskStore, Sentinel,
+)
+
+sentinel = Sentinel(
+    config,
+    broker=ApprovalBroker(PostgresApprovalStore("postgresql://app@db/sentinel")),
+    task_store=RedisTaskStore("redis://cache:6379/0"),
+)
+```
 
 **Skills** ([`io.modelcontextprotocol/skills`](https://modelcontextprotocol.io/extensions/skills/overview)).
 `skills/list` is filtered per agent, like `tools/list`. `skills/get`, `resources/read` and
@@ -964,6 +1022,7 @@ Every call produces one row in SQLite (WAL mode, so `report` can read while a pr
 | `arguments`, `result` | after redaction; `result` only with `log_results: true` |
 | `findings`, `redactions`, `injection_score` | what the scanner found (never the secret itself) |
 | `tenant_id`, `labels`, `approval_id` | from the call's `CallContext`; `approval_id` links the `pending_approval` row to its decision |
+| `prev_hash`, `row_hash` | the hash chain, with `audit.tamper_evident: true` (schema 4, 0.4.0) |
 
 A call that shadow mode let through also has a `shadow_blocked` row (see
 [Shadow mode](#shadow-mode)). `summary()` and `report` count calls, so neither
@@ -983,6 +1042,49 @@ Or query it from Python with `AuditLog(path).query(blocked_only=True, tenant_id=
 `.page(...)` and `.summary()`, or mount `create_audit_router` (see
 [Multi-tenant hosts](#multi-tenant-hosts)).
 
+### Tamper-evident hash chain
+
+Off by default. Turn it on and every new row is linked to the one before it:
+
+```yaml
+audit:
+  tamper_evident: true
+  signing_key_env: AUDIT_HMAC_KEY   # optional: HMAC-SHA256 instead of plain SHA-256
+```
+
+`row_hash` covers the previous row's `row_hash` plus the row's `ts`, `agent_id`, `tool`,
+`decision`, `reason`, `arguments` (as stored, after redaction), `tenant_id` and
+`approval_id`. The head of the chain is read and the row written in one
+`BEGIN IMMEDIATE` transaction, so the `sync` and `batched` writers, and several
+processes sharing the file, all extend one chain.
+
+```bash
+$ mcp-rbac-gateway verify-audit -c sentinel.yaml
+audit chain OK: 1,204 row(s) verified
+head: id 1204 hmac-sha256:9f2c…
+
+$ sqlite3 .sentinel/audit.db "UPDATE events SET decision='allowed' WHERE id=812"
+$ mcp-rbac-gateway verify-audit -c sentinel.yaml; echo $?
+audit chain BROKEN at row id 812 (1 problem(s) shown)
+  id 812: row_hash does not match the row: modified
+1
+```
+
+A modified row is reported at its own id, and a deleted row at the id of the row after
+it. `--json` prints the full `ChainVerificationResult`; from Python, call
+`AuditLog(path).verify_chain()`. Exit codes: `0` verified, `1` broken, `2` missing
+database, missing key, or no chained rows.
+
+What it does and does not prove:
+
+- With plain SHA-256, anyone who can write the file can also recompute every later hash.
+  Use `signing_key_env` and keep the key away from the machine that holds the database
+  if that matters to you.
+- Deleting the newest rows leaves a shorter chain that still verifies. Record
+  `head_hash` somewhere else (a log line, a ticket, a WORM bucket) to catch that.
+- Rows written before the chain was turned on have no hash and are reported as
+  `unchained_rows`. Turning the chain off again later makes new rows show up as breaks.
+
 ## CLI reference
 
 | Command | Purpose |
@@ -991,6 +1093,7 @@ Or query it from Python with `AuditLog(path).query(blocked_only=True, tenant_id=
 | `mcp-rbac-gateway serve -c CFG --upstream-url URL [--port 8765]` | HTTP proxy (Streamable HTTP at `/mcp`, legacy SSE at `/sse`), with the approval API when it has a token |
 | `mcp-rbac-gateway proxy-http -c CFG --upstream-url URL [--dual-era]` | stateless Streamable HTTP proxy for MCP 2026-07-28; `--dual-era` also serves 2025-era clients on the same endpoint |
 | `mcp-rbac-gateway report [--db DB] [--since 24h] [--agent A] [--json] [--watch N]` | Rich dashboard |
+| `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]` | check the audit hash chain; exit code 1 and the bad row id if a row was modified or deleted |
 | `mcp-rbac-gateway validate -c CFG` | validate the config and print effective policies |
 | `mcp-rbac-gateway check-policy CFG [-t TOOL]… [-a AGENT]…` | each agent's inheritance chain and effective allow/deny/approval, plus a decision per `--tool` |
 | `mcp-rbac-gateway check TOOL 'JSON' -a AGENT` | dry-run one decision (exit code 1 if denied) |

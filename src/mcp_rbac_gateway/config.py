@@ -361,13 +361,19 @@ class HitlConfig(_Strict):
         "(approval API only), auto_approve, auto_deny. When your app mounts the approval "
         "router, use api or webhook; auto_deny never waits for it.",
     )
-    store: Literal["memory", "sqlite"] = Field(
+    store: Literal["memory", "sqlite", "redis", "postgres"] = Field(
         default="memory",
         description="Where pending approvals live. sqlite survives restarts and is shared by "
-        "every process using the file.",
+        "every process using the file. redis and postgres are shared by replicas on any host "
+        "(install the redis or postgres extra and set store_url).",
     )
     store_path: str | None = Field(
         default=None, description="SQLite file for store: sqlite (default: audit.path)."
+    )
+    store_url: str | None = Field(
+        default=None,
+        description="store: redis or postgres: redis://... or postgresql://... "
+        "(use ${VAR} to keep passwords out of the file).",
     )
     timeout_seconds: float = Field(default=300.0, gt=0)
     tools: list[str] = Field(
@@ -379,6 +385,12 @@ class HitlConfig(_Strict):
         description="Require approval for tools whose MCP annotations set destructiveHint.",
     )
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
+
+    @model_validator(mode="after")
+    def _store_url_required(self) -> HitlConfig:
+        if self.store in ("redis", "postgres") and not self.store_url:
+            raise ValueError(f"hitl.store: {self.store} needs hitl.store_url")
+        return self
 
 
 class AuditConfig(_Strict):
@@ -402,6 +414,19 @@ class AuditConfig(_Strict):
         description="batched: rows that may wait. When full, writers block (rows are never "
         "dropped).",
     )
+    tamper_evident: bool = Field(
+        default=False,
+        description="Hash-chain every row: row_hash covers the previous row's hash and the "
+        "row's canonical fields, so a modified or deleted row breaks the chain. Check it with "
+        "AuditLog.verify_chain() or `mcp-rbac-gateway verify-audit`.",
+    )
+    signing_key_env: str | None = Field(
+        default=None,
+        min_length=1,
+        description="tamper_evident: name of the environment variable holding an HMAC-SHA256 "
+        "key. Without it rows use plain SHA-256, which proves integrity only against edits "
+        "that do not recompute the chain.",
+    )
 
 
 class TasksConfig(_Strict):
@@ -415,6 +440,18 @@ class TasksConfig(_Strict):
     ttl_seconds: float = Field(
         default=3600.0, gt=0, description="How long the gateway remembers a task."
     )
+    store: Literal["memory", "redis"] = Field(
+        default="memory",
+        description="Where task ownership lives. memory is per process; redis is shared by "
+        "every replica, so tasks/get|update|cancel work without sticky routing.",
+    )
+    store_url: str | None = Field(default=None, description="store: redis: redis://...")
+
+    @model_validator(mode="after")
+    def _store_url_required(self) -> TasksConfig:
+        if self.store == "redis" and not self.store_url:
+            raise ValueError("tasks.store: redis needs tasks.store_url")
+        return self
 
 
 class UpstreamConfig(_Strict):

@@ -35,14 +35,34 @@ version    release  change
 2          0.2.0    ``method``, ``protocol_version``, ``client_name``,
                     ``client_version``, ``traceparent``, ``tracestate``, ``meta``
 3          0.3.0    ``tenant_id``, ``labels``, ``approval_id``
+4          0.4.0    ``prev_hash``, ``row_hash`` (``audit.tamper_evident``)
 =========  =======  ==========================================================
+
+Hash chain
+----------
+With ``audit.tamper_evident: true`` every row is linked to the one before it.
+``row_hash`` is SHA-256 (or HMAC-SHA256 with ``audit.signing_key_env``) over
+the previous row's ``row_hash`` and the row's canonical fields (``ts``,
+``agent_id``, ``tool``, ``decision``, ``reason``, ``arguments``, ``tenant_id``,
+``approval_id``), as stored. The chain head is read and the row inserted in
+one ``BEGIN IMMEDIATE`` transaction, so processes sharing the file still build
+one chain. :meth:`AuditLog.verify_chain` (``mcp-rbac-gateway verify-audit``)
+recomputes it and names the first row whose content or link is wrong. Rows
+written before the chain was enabled have no hash and are reported as
+unchained. Two limits: plain SHA-256 can be recomputed by anyone who can write
+the file (use a key for that), and removing the newest rows leaves a valid
+shorter chain, so anchor :attr:`ChainVerificationResult.head_hash` somewhere
+else if you need to detect truncation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
+import os
 import queue
 import sqlite3
 import threading
@@ -58,18 +78,21 @@ from .config import AuditConfig
 from .models import AuditDecision, Finding
 
 __all__ = [
+    "GENESIS_HASH",
     "SCHEMA_VERSION",
     "AgentStats",
     "AuditEvent",
     "AuditLog",
     "AuditPage",
     "AuditSummary",
+    "ChainBreak",
+    "ChainVerificationResult",
     "ShadowStats",
     "ToolStats",
     "create_audit_router",
 ]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -109,6 +132,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("tenant_id", "TEXT"),
     ("labels", "TEXT"),
     ("approval_id", "TEXT"),
+    ("prev_hash", "TEXT"),
+    ("row_hash", "TEXT"),
 )
 _ADDED_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_events_trace ON events (traceparent)",
@@ -149,6 +174,12 @@ class AuditEvent(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
     approval_id: str | None = Field(
         default=None, description="The approval request this row belongs to, if any."
+    )
+    prev_hash: str | None = Field(
+        default=None, description="Hash chain: the previous row's row_hash. Set on write."
+    )
+    row_hash: str | None = Field(
+        default=None, description="Hash chain: this row's hash. Set on write; None if unchained."
     )
 
     @property
@@ -207,6 +238,68 @@ class AuditSummary(BaseModel):
     )
 
 
+class ChainBreak(BaseModel):
+    id: int = Field(description="The row where the chain stops verifying.")
+    reason: str
+    expected: str | None = None
+    actual: str | None = None
+
+
+class ChainVerificationResult(BaseModel):
+    ok: bool = Field(description="True when every chained row verifies.")
+    total_rows: int
+    verified_rows: int = Field(description="Chained rows whose hash and link both check out.")
+    unchained_rows: int = Field(
+        description="Rows written before the chain started (no row_hash); not covered."
+    )
+    first_bad_id: int | None = None
+    breaks: list[ChainBreak] = Field(default_factory=list)
+    head_id: int | None = Field(default=None, description="Id of the last chained row.")
+    head_hash: str | None = Field(
+        default=None,
+        description="row_hash of the last chained row: anchor it elsewhere to detect truncation.",
+    )
+
+
+GENESIS_HASH = "0" * 64  # prev_hash of the first chained row
+_HASHED_FIELDS = (
+    "ts",
+    "agent_id",
+    "tool",
+    "decision",
+    "reason",
+    "arguments",
+    "tenant_id",
+    "approval_id",
+)
+
+
+def _chain_hash(prev_hash: str, fields: Sequence[Any], key: bytes | None) -> str:
+    """``row_hash`` for one row: prefixed with the algorithm so a verifier can tell them apart."""
+    payload = json.dumps(
+        ["mcp-rbac-gateway/audit/v1", prev_hash, *fields],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if key is None:
+        return "sha256:" + hashlib.sha256(payload).hexdigest()
+    return "hmac-sha256:" + hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def _resolve_key(env_name: str | None, *, required: bool) -> bytes | None:
+    if not env_name:
+        return None
+    value = os.environ.get(env_name)
+    if not value:
+        if required:
+            raise RuntimeError(
+                f"audit.signing_key_env names {env_name}, but that environment variable is "
+                "not set: refusing to write an unsigned chain"
+            )
+        return None
+    return value.encode("utf-8")
+
+
 def _truncate(value: Any, limit: int) -> str | None:
     if value is None:
         return None
@@ -227,13 +320,40 @@ def _percentile(values: list[float], pct: float) -> float | None:
 logger = logging.getLogger("mcp_rbac_gateway.audit")
 _FLUSH = object()  # queue marker: write what you have now
 
-_INSERT = """INSERT INTO events (ts, agent_id, tool, decision, reason, latency_ms,
-                   transport, request_id, session_id, approver, arguments, result, findings,
-                   redactions, injection_score, is_error, method, protocol_version,
-                   client_name, client_version, traceparent, tracestate, meta,
-                   tenant_id, labels, approval_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+_COLUMNS = (
+    "ts",
+    "agent_id",
+    "tool",
+    "decision",
+    "reason",
+    "latency_ms",
+    "transport",
+    "request_id",
+    "session_id",
+    "approver",
+    "arguments",
+    "result",
+    "findings",
+    "redactions",
+    "injection_score",
+    "is_error",
+    "method",
+    "protocol_version",
+    "client_name",
+    "client_version",
+    "traceparent",
+    "tracestate",
+    "meta",
+    "tenant_id",
+    "labels",
+    "approval_id",
+)  # the order of AuditLog._row; prev_hash and row_hash are appended on insert
+_HASHED_INDEX = tuple(_COLUMNS.index(name) for name in _HASHED_FIELDS)
+_INSERT = (
+    f"INSERT INTO events ({', '.join(_COLUMNS)}, prev_hash, row_hash) "
+    f"VALUES ({', '.join('?' * (len(_COLUMNS) + 2))})"
+)
+_CHAIN_HEAD = "SELECT row_hash FROM events WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1"
 
 
 class AuditLog:
@@ -245,6 +365,8 @@ class AuditLog:
         if str(self.path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._chain = self.config.tamper_evident
+        self._key = _resolve_key(self.config.signing_key_env, required=self._chain)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=10)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -348,10 +470,36 @@ class AuditLog:
             self._queue.put(row)
             return 0
         with self._cursor() as cur:
-            cur.execute(_INSERT, row)
-            row_id = cur.lastrowid
+            row_id = self._insert(cur, [row])
         event.id = row_id
         return int(row_id or 0)
+
+    def _insert(self, cur: sqlite3.Cursor, rows: list[tuple[Any, ...]]) -> int | None:
+        """Insert rows (caller holds ``self._lock``); return the last row id.
+
+        With the hash chain, the head is read and the rows inserted in one
+        ``BEGIN IMMEDIATE`` transaction, so no other writer (thread or
+        process) can append between the read and the insert.
+        """
+        if not self._chain:
+            if len(rows) == 1:
+                cur.execute(_INSERT, (*rows[0], None, None))
+                return cur.lastrowid
+            cur.executemany(_INSERT, [(*row, None, None) for row in rows])
+            return None
+        try:
+            if not self._conn.in_transaction:
+                cur.execute("BEGIN IMMEDIATE")
+            head = cur.execute(_CHAIN_HEAD).fetchone()
+            prev = head[0] if head else GENESIS_HASH
+            for row in rows:
+                row_hash = _chain_hash(prev, [row[i] for i in _HASHED_INDEX], self._key)
+                cur.execute(_INSERT, (*row, prev, row_hash))
+                prev = row_hash
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return cur.lastrowid
 
     async def record(self, event: AuditEvent) -> int:
         if self._queue is not None and not self._queue.full():
@@ -396,7 +544,7 @@ class AuditLog:
             try:
                 if batch:
                     with self._cursor() as cur:
-                        cur.executemany(_INSERT, batch)
+                        self._insert(cur, batch)
             except BaseException as exc:  # pragma: no cover - disk full, db closed
                 self._writer_error = exc
                 logger.exception("audit writer failed; %d row(s) lost", len(batch))
@@ -539,6 +687,78 @@ class AuditLog:
             ],
         )
 
+    def verify_chain(
+        self, *, key: bytes | str | None = None, max_breaks: int = 100
+    ) -> ChainVerificationResult:
+        """Recompute the hash chain and report every row that does not verify.
+
+        A modified row fails its own hash; a deleted row breaks the link of
+        the row after it (``prev_hash`` no longer matches). Verification then
+        continues from the stored hash, so one edit is reported once, at its
+        own row id. ``key`` defaults to the one named by
+        ``audit.signing_key_env``. Rows are read in pages, so the database
+        can be any size and writers are never held up for long.
+        """
+        if isinstance(key, str):
+            key = key.encode("utf-8")
+        if key is None:
+            key = self._key or _resolve_key(self.config.signing_key_env, required=False)
+        columns = ", ".join(("id", "prev_hash", "row_hash", *_HASHED_FIELDS))
+        result = ChainVerificationResult(ok=True, total_rows=0, verified_rows=0, unchained_rows=0)
+        prev: str | None = None  # None until the first chained row
+
+        def fail(row_id: int, reason: str, expected: str | None, actual: str | None) -> None:
+            result.ok = False
+            if result.first_bad_id is None:
+                result.first_bad_id = row_id
+            if len(result.breaks) < max_breaks:
+                result.breaks.append(
+                    ChainBreak(id=row_id, reason=reason, expected=expected, actual=actual)
+                )
+
+        last_id = 0
+        while True:
+            rows = self._fetch(
+                f"SELECT {columns} FROM events WHERE id > ? ORDER BY id LIMIT 1000", [last_id]
+            )
+            if not rows:
+                break
+            for r in rows:
+                last_id = r["id"]
+                result.total_rows += 1
+                stored = r["row_hash"]
+                if stored is None:
+                    if prev is None:
+                        result.unchained_rows += 1
+                    else:
+                        fail(last_id, "row has no hash inside the chain", None, None)
+                    continue
+                expected_prev = GENESIS_HASH if prev is None else prev
+                link_ok = r["prev_hash"] == expected_prev
+                if not link_ok:
+                    fail(
+                        last_id,
+                        "prev_hash does not match the previous row: a row before it was "
+                        "deleted, inserted or reordered",
+                        expected_prev,
+                        r["prev_hash"],
+                    )
+                signed = stored.startswith("hmac-sha256:")
+                if signed and key is None:
+                    fail(last_id, "row is HMAC-signed but no signing key was given", None, stored)
+                elif key is not None and not signed:
+                    fail(last_id, "row is not HMAC-signed but a key was given", None, stored)
+                else:
+                    fields = [r[name] for name in _HASHED_FIELDS]
+                    computed = _chain_hash(r["prev_hash"] or "", fields, key)
+                    if not hmac.compare_digest(computed.encode(), str(stored).encode()):
+                        fail(last_id, "row_hash does not match the row: modified", computed, stored)
+                    elif link_ok:
+                        result.verified_rows += 1
+                prev = stored
+                result.head_id, result.head_hash = last_id, stored
+        return result
+
     def count(self) -> int:
         rows = self._fetch("SELECT COUNT(*) AS n FROM events", [])
         return int(rows[0]["n"])
@@ -648,6 +868,8 @@ class AuditLog:
             tenant_id=row["tenant_id"],
             labels=_as_dict(load(row["labels"])) or {},
             approval_id=row["approval_id"],
+            prev_hash=row["prev_hash"],
+            row_hash=row["row_hash"],
         )
 
 

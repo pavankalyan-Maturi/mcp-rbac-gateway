@@ -9,9 +9,17 @@ from .approvals import (
     ApprovalStatus,
     ApprovalStore,
     MemoryApprovalStore,
+    PostgresApprovalStore,
+    RedisApprovalStore,
     SqliteApprovalStore,
 )
-from .audit import AuditEvent, AuditLog, AuditPage, create_audit_router
+from .audit import (
+    AuditEvent,
+    AuditLog,
+    AuditPage,
+    ChainVerificationResult,
+    create_audit_router,
+)
 from .config import SentinelConfig, load_config
 from .context import CallContext, call_context, current_call_context
 from .gateway import ResultCheck, Sentinel, ToolBlockedError, agent_context, current_agent
@@ -29,7 +37,7 @@ from .hitl import (
     create_approval_router,
 )
 from .limiter import CallLimiter, LimitHit
-from .mcp import RequestMeta, TaskRegistry
+from .mcp import MemoryTaskStore, RedisTaskStore, RequestMeta, TaskRegistry, TaskStore
 from .models import (
     AuditDecision,
     CallVerdict,
@@ -72,8 +80,10 @@ __all__ = [
     "CallVerdict",
     "CallableClassifier",
     "CallbackApprover",
+    "ChainVerificationResult",
     "Finding",
     "MemoryApprovalStore",
+    "MemoryTaskStore",
     "DualHttpProxy",
     "HttpProxy",
     "InjectionClassifier",
@@ -81,7 +91,10 @@ __all__ = [
     "MessageInterceptor",
     "PolicyAction",
     "PolicyDecision",
+    "PostgresApprovalStore",
     "PolicyEngine",
+    "RedisApprovalStore",
+    "RedisTaskStore",
     "RequestMeta",
     "ResultCheck",
     "ScanResult",
@@ -92,6 +105,7 @@ __all__ = [
     "StatelessHttpProxy",
     "StdioProxy",
     "TaskRegistry",
+    "TaskStore",
     "ToolBlockedError",
     "ToolDenial",
     "WebhookApprover",
