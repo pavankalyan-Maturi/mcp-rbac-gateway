@@ -34,6 +34,7 @@ from .hitl import (
     WebhookApprover,
     create_approval_router,
 )
+from .limiter import CallLimiter, LimitHit
 from .mcp import RequestMeta, TaskRegistry
 from .models import (
     AuditDecision,
@@ -53,7 +54,7 @@ from .proxy import (
     StdioProxy,
     guard,
 )
-from .scanner import Scanner
+from .scanner import CallableClassifier, InjectionClassifier, Scanner
 from .sync import run_sync
 
 __all__ = [
@@ -72,14 +73,18 @@ __all__ = [
     "AuditPage",
     "AutoApprover",
     "CallContext",
+    "CallLimiter",
     "CLIApprover",
     "CallVerdict",
+    "CallableClassifier",
     "CallbackApprover",
     "ChainVerificationResult",
     "Finding",
     "MemoryApprovalStore",
     "DualHttpProxy",
     "HttpProxy",
+    "InjectionClassifier",
+    "LimitHit",
     "MessageInterceptor",
     "PolicyAction",
     "PolicyDecision",

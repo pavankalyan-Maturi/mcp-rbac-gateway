@@ -11,24 +11,36 @@
   between 0 and 1. At or above ``threshold`` the configured action applies.
 
 The scanner is deterministic, dependency-free and fast enough to run inline on
-every call. It is a defence-in-depth layer, not a guarantee: pair it with
+every call. An optional :class:`InjectionClassifier` (a local ONNX/DeBERTa model,
+an LLM-as-a-judge call, anything with ``async def classify(text) -> float``) can
+be plugged in for the *gray zone*: payloads whose heuristic score is at least
+``classifier_min_score`` but below ``threshold``. Clean payloads never reach it.
+
+The scanner is a defence-in-depth layer, not a guarantee: pair it with
 least-privilege policies and human approval for anything destructive.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from .config import ScannerConfig
 from .models import Finding, ScanResult
 
 __all__ = [
     "BUILTIN_DETECTORS",
+    "CLASSIFIER_DETECTOR",
+    "CLASSIFIER_ERROR_DETECTOR",
     "INJECTION_HEURISTICS",
+    "CallableClassifier",
     "Detector",
+    "InjectionClassifier",
     "InjectionHeuristic",
     "Scanner",
     "luhn_valid",
@@ -225,12 +237,58 @@ INJECTION_HEURISTICS: list[InjectionHeuristic] = [
 
 _INVISIBLE = re.compile(r"[\U000E0000-\U000E007F​-‍⁠-⁤﻿]")
 
+# Finding.detector values written by classifier escalation.
+CLASSIFIER_DETECTOR = "classifier"
+CLASSIFIER_ERROR_DETECTOR = "classifier_error"
+
+
+@runtime_checkable
+class InjectionClassifier(Protocol):
+    """A pluggable prompt-injection model.
+
+    ``classify`` returns the probability, from 0.0 to 1.0, that ``text`` is a
+    prompt injection. The text it receives is already redacted. Anything with
+    this method fits: a local ONNX/DeBERTa model run in a thread, an HTTP call
+    to an LLM judge, a rules service. No dependency is added to the gateway.
+    """
+
+    async def classify(self, text: str) -> float: ...
+
+
+class CallableClassifier:
+    """Adapt a plain ``async def judge(text) -> float`` to :class:`InjectionClassifier`."""
+
+    def __init__(self, fn: Callable[[str], Awaitable[float]]) -> None:
+        self.fn = fn
+
+    async def classify(self, text: str) -> float:
+        return await self.fn(text)
+
+
+def as_classifier(
+    value: InjectionClassifier | Callable[[str], Awaitable[float]] | None,
+) -> InjectionClassifier | None:
+    if value is None or isinstance(value, InjectionClassifier):
+        return value
+    if callable(value):
+        return CallableClassifier(value)
+    raise TypeError(
+        "classifier must implement `async def classify(self, text: str) -> float` "
+        f"or be an async callable, got {type(value).__name__}"
+    )
+
 
 class Scanner:
     """Redacts sensitive data and scores prompt-injection risk in JSON payloads."""
 
-    def __init__(self, config: ScannerConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: ScannerConfig | None = None,
+        *,
+        classifier: InjectionClassifier | Callable[[str], Awaitable[float]] | None = None,
+    ) -> None:
         self.config = config or ScannerConfig()
+        self.classifier = as_classifier(classifier)
         self._custom: list[Detector] = [
             Detector(p.name, "custom", re.compile(p.pattern), replacement=p.replacement)
             for p in self.config.custom_patterns
@@ -336,6 +394,71 @@ class Scanner:
 
     def is_injection(self, score: float) -> bool:
         return score >= self.config.prompt_injection.threshold
+
+    def wants_classifier(self, score: float) -> bool:
+        """Whether a heuristic ``score`` falls in the gray zone that goes to the classifier."""
+        cfg = self.config.prompt_injection
+        if self.classifier is None or not (self.config.enabled and cfg.enabled):
+            return False
+        if score >= cfg.threshold:
+            return False  # the heuristics already decided
+        return cfg.classifier_min_score == 0.0 or score >= cfg.classifier_min_score
+
+    async def escalate(self, result: ScanResult) -> ScanResult:
+        """Ask the classifier about a gray-zone ``result`` and fold in its answer.
+
+        Updates ``result`` in place and returns it. Outside the gray zone this
+        returns at once without calling the classifier. The classifier sees the
+        payload's strings (already redacted) joined by newlines. Its score is
+        combined with the heuristic score (``classifier_combine``) and recorded
+        as a ``classifier`` finding. If it raises, times out or returns
+        something that is not a number in [0, 1], a ``classifier_error``
+        finding is recorded and, with ``classifier_on_error: block``, the score
+        becomes 1.0 (fail closed).
+        """
+        if not self.wants_classifier(result.injection_score):
+            return result
+        assert self.classifier is not None
+        cfg = self.config.prompt_injection
+        text = "\n".join(t for _, t in _iter_strings(result.payload, "$"))
+        heuristic = result.injection_score
+        try:
+            pending = self.classifier.classify(text)
+            if not inspect.isawaitable(pending):
+                raise TypeError("classify() must be async (it returned a non-awaitable)")
+            raw = await asyncio.wait_for(pending, cfg.classifier_timeout_seconds)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise TypeError(f"classify() returned {type(raw).__name__}, not a float")
+            score = float(raw)
+            if math.isnan(score) or not 0.0 <= score <= 1.0:
+                raise ValueError(f"classify() returned {raw!r}, outside [0, 1]")
+        except Exception as exc:  # noqa: BLE001 - any failure must fail closed
+            if isinstance(exc, asyncio.TimeoutError):
+                message = f"timed out after {cfg.classifier_timeout_seconds:g}s"
+            else:
+                message = f"{type(exc).__name__}: {exc}"
+            fail_closed = cfg.classifier_on_error == "block"
+            result.findings.append(
+                Finding(
+                    kind="injection",
+                    detector=CLASSIFIER_ERROR_DETECTOR,
+                    path="$",
+                    score=1.0 if fail_closed else 0.0,
+                    excerpt=message[:200],
+                )
+            )
+            if fail_closed:
+                result.injection_score = 1.0
+            return result
+        if cfg.classifier_combine == "max":
+            combined = max(heuristic, score)
+        else:
+            combined = 1.0 - (1.0 - heuristic) * (1.0 - score)
+        result.findings.append(
+            Finding(kind="injection", detector=CLASSIFIER_DETECTOR, path="$", score=score)
+        )
+        result.injection_score = round(combined, 4)
+        return result
 
     # ------------------------------------------------------------- high level
 

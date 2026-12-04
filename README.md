@@ -44,6 +44,7 @@ Both paths share the same engine, so a rule behaves the same way whichever route
 - [Configuration: `sentinel.yaml`](#configuration-sentinelyaml)
 - [Policy & RBAC](#policy--rbac)
 - [Security scanner](#security-scanner)
+- [Rate limits and loop detection](#rate-limits-and-loop-detection)
 - [Human-in-the-loop approvals](#human-in-the-loop-approvals)
 - [Stateless MCP (2026-07-28)](#stateless-mcp-2026-07-28)
 - [Python API & decorator](#python-api--decorator)
@@ -258,7 +259,10 @@ flowchart TD
     AL -- yes --> ARG{"argument constraints pass?"}
     ARG -- no --> X1
     ARG -- yes --> RED["redact secrets in arguments"]
-    RED --> APP{"approval needed?<br/>require_approval / hitl.tools /<br/>hitl.rules / destructiveHint"}
+    RED --> LIM{"rate_limit used up, or<br/>too many identical calls in a row?"}
+    LIM -- "rate limit" --> X5["BLOCKED_RATE_LIMIT<br/>(retryable)"]
+    LIM -- "loop" --> X6["BLOCKED_LOOP"]
+    LIM -- no --> APP{"approval needed?<br/>require_approval / hitl.tools /<br/>hitl.rules / destructiveHint"}
     APP -- yes --> HU{"human decision"}
     HU -- deny --> X2["DENIED_BY_HUMAN"]
     HU -- timeout --> X3["APPROVAL_TIMEOUT"]
@@ -289,11 +293,18 @@ from the environment.
 | `agents.<name>.methods.allow` / `deny` | `[]` | Globs of JSON-RPC methods other than `tools/call` (`tasks/*`, `skills/get`, `prompts/get` ...). Deny wins. With no `allow` list, unmentioned methods are allowed. |
 | `agents.<name>.skills.allow` / `deny` | `[]` | Globs of skill paths (`skill://<path>/SKILL.md`). Unmentioned skills follow `default_action`. |
 | `agents.<name>.token_env` | - | Env var holding this agent's token for the HTTP proxy. |
+| `agents.<name>.rate_limit` | - | Sliding-window limit per tool, such as `20/minute`, `100/hour`, `5/10s`. Counted per tenant, session, agent and tool. See [rate limits](#rate-limits-and-loop-detection). |
+| `agents.<name>.max_consecutive_identical_calls` | - | Block a call that repeats the previous call of the session (same tool, same arguments) more than this many times in a row. |
+| `agents.<name>.arguments.<tool-glob>.rate_limit` / `max_consecutive_identical_calls` | - | The same limits for matching tools only, overriding the agent-level value. `unlimited` and `0` switch a limit off. |
 | `scanner.redact_inputs` / `redact_outputs` | `true` | Redact tool arguments / results. |
 | `scanner.input_detectors` | secrets only | Detectors applied to arguments. |
 | `scanner.output_detectors` | all | Detectors applied to results. |
 | `scanner.custom_patterns` | `[]` | `{name, pattern, replacement?}` |
 | `scanner.prompt_injection` | `block @ 0.7` | `enabled`, `action: warn\|block`, `threshold`, `extra_patterns`. |
+| `scanner.prompt_injection.classifier_min_score` | `0.30` | With a classifier plugged in, heuristic scores in `[classifier_min_score, threshold)` go to it. `0.0` sends everything. |
+| `scanner.prompt_injection.classifier_combine` | `max` | `max` or `noisy_or` (`1 − (1 − h)(1 − c)`). |
+| `scanner.prompt_injection.classifier_timeout_seconds` | `5.0` | Longest one classifier call may take. |
+| `scanner.prompt_injection.classifier_on_error` | `block` | On a classifier error or timeout: `block` fails closed, `warn` keeps the heuristic score. |
 | `scanner.scan_inputs_for_injection` | `false` | Also score arguments for injection. |
 | `scanner.strip_invisible` | `true` | Strip zero-width and Unicode tag characters from results. |
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
@@ -397,6 +408,71 @@ $ mcp-rbac-gateway check -a researcher read_file '{"path": "/workspace/../etc/pa
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
 
+## Rate limits and loop detection
+
+Agents get stuck. A model that misreads a tool result can call the same tool with the same
+arguments forever, and a buggy planner can hammer an expensive API. Two optional limits
+stop both, per agent and per tool:
+
+```yaml
+agents:
+  researcher:
+    allow: ["search_*", "read_file", "run_sql"]
+    rate_limit: 20/minute                 # every tool, counted separately
+    max_consecutive_identical_calls: 3    # the 4th identical call in a row is blocked
+    arguments:
+      run_sql:
+        rate_limit: 5/minute              # overrides 20/minute for run_sql
+        query: { pattern: '(?is)\s*select\b.*' }
+      "search_*":
+        rate_limit: unlimited             # lift the agent-level limit for these tools
+        max_consecutive_identical_calls: 0
+```
+
+**`rate_limit`** is `<calls>/<window>`. The window is a unit (`second`, `minute`, `hour`,
+`day`, or `s`, `m`, `h`, `d`), optionally with a count: `5/10s`, `100/2 hours`. It is a
+true sliding window: a call is refused when that many calls were already let through in the
+last window, and the refusal says how long until the oldest one expires. Calls are counted
+per **(tenant, session, agent, tool)**, so two tenants, two conversations or two tools never
+share a budget. A refused call is not counted.
+
+**`max_consecutive_identical_calls`** compares each call with the previous one in the same
+session (or, when the call has no session id, the same agent): same tool name and the same
+arguments as canonical JSON (key order does not matter). With `3`, three identical calls in
+a row go through and the fourth is refused, and so is every further repeat until a
+different call breaks the streak.
+
+**Where the limits come from.** An `arguments.<tool-glob>` entry that sets a limit wins
+for matching tools. Otherwise the agent-level value applies. Both follow `inherits`, and
+the nearest agent in the chain wins, so unlike argument constraints a child *can* loosen
+a parent's limit. A scalar under `rate_limit` or `max_consecutive_identical_calls` inside
+`arguments.<tool-glob>` is a limit; a mapping is still a constraint on an argument of that
+name.
+
+**What the model sees.** Both outcomes are audited and returned as a `ToolDenial` with
+`on_block="result"`:
+
+```text
+[mcp-rbac-gateway] tool_denied
+tool: run_sql
+decision: blocked_rate_limit
+retryable: true
+reason: rate limit 5/minute for tool 'run_sql' reached by agent 'researcher'; retry after 41.2s (agents.researcher.arguments[run_sql].rate_limit)
+hint: You have called this tool too often. Wait at least retry_after_seconds before calling it again, and do not retry in a tight loop; continue with other work meanwhile.
+retry_after_seconds: 41.2
+```
+
+`blocked_loop` is `retryable: false` and tells the model to change its approach instead of
+repeating the call. `CallVerdict.retry_after_seconds` and `ToolDenial.retry_after_seconds`
+carry the wait for code. Both decisions count as blocks in `report`, `summary()` and
+`query(blocked_only=True)`.
+
+The limits are checked after policy and the input-injection scan and before approval, so
+denied calls never use up a budget. Counts live in memory in each `Sentinel`
+(`sentinel.limiter`); with several gateway processes, each enforces the limit on its own
+traffic. Call `sentinel.limiter.reset(session_id=...)` when a conversation ends to free its
+state early; otherwise the least recently used keys are dropped beyond 100,000.
+
 ## Security scanner
 
 ### Redaction
@@ -440,6 +516,50 @@ With `action: block` (the default) and a score at or above `threshold` (default 
 result is **withheld**. The agent gets an `isError` result that explains why, and the
 audit row records `blocked_injection`. With `action: warn`, the result goes through and
 the score is logged.
+
+### Plugging in your own injection classifier
+
+The heuristics are fast but only know known phrasings. For the gray zone, where they are
+suspicious but not sure, you can plug in your own model: a local ONNX or DeBERTa
+classifier, an LLM-as-a-judge call, or anything else with this method:
+
+```python
+from mcp_rbac_gateway import InjectionClassifier, Sentinel
+
+class Judge:  # satisfies the InjectionClassifier protocol
+    async def classify(self, text: str) -> float:
+        return await my_model.score(text)  # probability of injection, 0.0 to 1.0
+
+gateway = Sentinel.from_yaml("sentinel.yaml", classifier=Judge())
+# or a plain async function: Sentinel(config, classifier=my_async_judge)
+```
+
+```yaml
+scanner:
+  prompt_injection:
+    threshold: 0.7
+    classifier_min_score: 0.30   # escalate heuristic scores in [0.30, 0.70)
+    classifier_combine: max      # or noisy_or
+    classifier_timeout_seconds: 2
+    classifier_on_error: block   # fail closed (default) or warn
+```
+
+- **Clean text never reaches the classifier.** A heuristic score below
+  `classifier_min_score` returns at once, and one at or above `threshold` is already
+  decided. Set `classifier_min_score: 0.0` to send every payload.
+- The classifier sees the payload's strings **after redaction**, joined by newlines, so an
+  external judge never receives the secrets the scanner removed.
+- Its score is combined with the heuristic score (`max`, or `noisy_or` so that two weak
+  signals can add up) and recorded as a `classifier` finding.
+- **Errors fail closed.** If it raises, times out or returns something that is not a
+  number in `[0, 1]`, a `classifier_error` finding is recorded and the payload is scored
+  1.0, so `action: block` withholds it. With `classifier_on_error: warn` the heuristic
+  score stands and a warning is logged.
+- It runs in `check_call()` when `scan_inputs_for_injection` is on, and on every tool and
+  task result. In async code use `await gateway.check_result_async(result)`;
+  `check_result()` is the blocking form. `needs_approval()` and non-tool methods use the
+  heuristics only.
+- The package adds no dependency for this: the model and its runtime are yours.
 
 ## Human-in-the-loop approvals
 
@@ -892,12 +1012,16 @@ Both examples run as part of the test suite (`tests/test_examples.py`).
 mcp-rbac-gateway is **defence in depth**, not a sandbox.
 
 - **Detection is heuristic.** The injection scanner catches common attack patterns, not
-  all of them. Pair it with least-privilege policies and approvals for anything destructive.
+  all of them. A plugged-in classifier helps in the gray zone but is a model, not a proof.
+  Pair both with least-privilege policies and approvals for anything destructive.
 - **Redaction is pattern-based.** Add `custom_patterns` for secret formats specific to
   your organisation.
 - **Identity comes from the transport.** With `wrap`, whoever launches the proxy picks
   `--agent`. With `serve`, set `token_env` on agents so callers must present
   `X-Sentinel-Token`; the `X-Sentinel-Agent` header alone is then ignored.
+- **Rate limits are per process.** `rate_limit` and `max_consecutive_identical_calls` are
+  counted in memory, so N replicas allow up to N times the limit in total. They stop
+  runaway agents; they are not a billing-grade quota.
 - **Fail closed.** Unknown agents get `default_agent`. Unknown tools are denied by
   default. Approval errors and timeouts block the call.
 - JSON-RPC batches are inspected item by item (`serve`, `wrap`); `proxy-http` rejects them. Messages the proxy doesn't need to

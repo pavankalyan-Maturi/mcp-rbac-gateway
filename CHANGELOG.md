@@ -2,6 +2,40 @@
 
 ## 0.4.0 - unreleased
 
+### Per-agent rate limiting and runaway-loop detection
+
+- New optional `rate_limit` (`"20/minute"`, `"100/hour"`, `"5/10s"`) and
+  `max_consecutive_identical_calls` under `agents.<name>`, and the same two keys under
+  `agents.<name>.arguments.<tool-glob>` to override them for matching tools (`unlimited` /
+  `0` switch a limit off). Validated strictly at load time.
+- Rate limits are sliding windows counted per (tenant, session, agent, tool). Loop
+  detection compares each call with the previous one of the same session (or agent, when
+  there is no session) by tool and canonical JSON arguments.
+- New audit decisions `blocked_rate_limit` (retryable, with `retry_after_seconds` on
+  `CallVerdict` and `ToolDenial`) and `blocked_loop` (not retryable). Both count as blocks
+  in `report`, `summary()` and `query(blocked_only=True)`. No schema change: `decision` is
+  a text column. A 0.3 library reading a database that holds these rows will not know
+  the new values.
+- New `CallLimiter` (`sentinel.limiter`) and `PolicyEngine.call_limits()`.
+- `rate_limit` or `max_consecutive_identical_calls` with a scalar value inside
+  `arguments.<tool-glob>` is now a limit, not an argument name. A mapping there is still an
+  argument constraint, so existing configs keep their meaning.
+
+### Pluggable injection classifier
+
+- New runtime-checkable `InjectionClassifier` protocol (`async def classify(self, text)
+  -> float`) and `CallableClassifier` adapter for a plain async function. Pass either as
+  `Sentinel(..., classifier=...)` or `Scanner(..., classifier=...)`. No new dependencies.
+- Gray-zone escalation: heuristic scores in `[classifier_min_score, threshold)` (always,
+  when `classifier_min_score` is `0.0`) are sent to the classifier, and the scores are
+  combined with `classifier_combine: max | noisy_or`. New config:
+  `scanner.prompt_injection.classifier_min_score` (0.30), `classifier_combine` (`max`),
+  `classifier_timeout_seconds` (5.0), `classifier_on_error: block | warn` (`block`).
+- Classifier errors, timeouts and invalid scores fail closed by default and are recorded
+  as a `classifier_error` finding.
+- New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
+  `run_sync`; the proxies and `Sentinel.call` use the async form.
+
 ### Tamper-evident audit hash chain
 
 - New `audit.tamper_evident` (default `false`) and `audit.signing_key_env`. When on, each
