@@ -559,3 +559,29 @@ async def test_memory_task_store_is_per_replica() -> None:
     await _create_task(replica_a, "task-1")
     refused = await _task_request(replica_b, "guest", "tasks/get", "task-1")
     assert refused.forward is None
+
+
+async def test_submitted_request_is_woken_by_another_replica(replicas: Any) -> None:
+    # submit() (the api/webhook approvers' path) keeps a local future; a decision made on
+    # another replica must still wake it through the store, not after the poll interval.
+    waiting = ApprovalBroker(replicas(), poll_interval=30.0, max_poll_interval=30.0)
+    deciding = ApprovalBroker(replicas())
+    request = _request()
+    waiting.submit(request)
+    await waiting.store.wait_for_change("warm-up", 0.2)  # type: ignore[attr-defined]
+    task = asyncio.create_task(waiting.wait(request.id))
+    await asyncio.sleep(0.1)
+    assert deciding.resolve(request.id, ApprovalResponse(approved=True, approver="bob"))
+    response = await asyncio.wait_for(task, 5.0)
+    assert response.approved and response.approver == "bob"
+
+
+async def test_submitted_request_still_resolves_locally(replicas: Any) -> None:
+    broker = ApprovalBroker(replicas(), poll_interval=30.0, max_poll_interval=30.0)
+    request = _request()
+    broker.submit(request)
+    task = asyncio.create_task(broker.wait(request.id))
+    await asyncio.sleep(0.05)
+    assert broker.resolve(request.id, ApprovalResponse(approved=False, approver="carol"))
+    response = await asyncio.wait_for(task, 5.0)
+    assert not response.approved and response.approver == "carol"
