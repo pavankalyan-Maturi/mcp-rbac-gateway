@@ -346,6 +346,8 @@ _DECISION_STYLE = {
     AuditDecision.ERROR.value: "bright_red",
     AuditDecision.PENDING_APPROVAL.value: "blue",
     AuditDecision.SHADOW_BLOCKED.value: "bold yellow",
+    AuditDecision.BLOCKED_RATE_LIMIT.value: "yellow",
+    AuditDecision.BLOCKED_LOOP.value: "bright_magenta",
 }
 
 

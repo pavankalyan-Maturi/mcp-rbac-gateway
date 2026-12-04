@@ -20,6 +20,7 @@ __all__ = [
     "AgentPolicy",
     "ApprovalRule",
     "AuditConfig",
+    "CallLimits",
     "CustomPattern",
     "EnforcementMode",
     "HitlConfig",
@@ -31,6 +32,7 @@ __all__ = [
     "UpstreamConfig",
     "WebhookConfig",
     "load_config",
+    "parse_rate_limit",
 ]
 
 
@@ -66,6 +68,72 @@ class ArgumentConstraint(_Strict):
     allowed_values: list[Any] | None = None
 
     _check = field_validator("pattern", "deny_pattern")(_check_regex)
+
+
+_RATE_UNITS: dict[str, float] = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_RATE_RE = re.compile(
+    r"^(\d+)\s*/\s*(\d+(?:\.\d+)?)?\s*"
+    r"(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)$"
+)
+UNLIMITED = "unlimited"
+
+
+def parse_rate_limit(value: str) -> tuple[int, float] | None:
+    """``"20/minute"`` -> ``(20, 60.0)``; ``"5/10s"`` -> ``(5, 10.0)``; ``"unlimited"`` -> None.
+
+    The window is ``[<count>] <unit>`` where the unit is second, minute, hour
+    or day (singular, plural or abbreviated: ``s``, ``sec``, ``m``, ``min``,
+    ``h``, ``hr``, ``d``). Raises :class:`ValueError` for anything else.
+    """
+    text = value.strip().lower()
+    if text == UNLIMITED:
+        return None
+    match = _RATE_RE.match(text)
+    if match is None:
+        raise ValueError(
+            f"invalid rate_limit {value!r}: use '<calls>/<window>' such as '20/minute', "
+            "'100/hour', '5/10s', or 'unlimited'"
+        )
+    calls = int(match.group(1))
+    window = float(match.group(2) or 1) * _RATE_UNITS[match.group(3)[0]]
+    if calls < 1 or window <= 0:
+        raise ValueError(f"invalid rate_limit {value!r}: calls and window must be positive")
+    return calls, window
+
+
+def _check_rate(value: str | None) -> str | None:
+    if value is not None:
+        parse_rate_limit(value)
+    return value
+
+
+_LIMIT_KEYS = ("rate_limit", "max_consecutive_identical_calls")
+
+
+class CallLimits(_Strict):
+    """Rate and loop limits for the tools matching one ``arguments`` glob.
+
+    Written in ``sentinel.yaml`` next to the argument constraints of that glob
+    (``agents.<name>.arguments.<tool-glob>.rate_limit``); a scalar value under
+    one of these two keys is a limit, a mapping is a constraint on an argument
+    of that name.
+    """
+
+    rate_limit: str | None = Field(
+        default=None,
+        strict=True,
+        description="Sliding-window limit such as '20/minute'; 'unlimited' lifts an "
+        "agent-level limit for these tools.",
+    )
+    max_consecutive_identical_calls: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        description="Block a call repeating the previous one (same tool and arguments) "
+        "more than this many times in a row; 0 turns an agent-level limit off.",
+    )
+
+    _check = field_validator("rate_limit")(_check_rate)
 
 
 class NameRules(_Strict):
@@ -115,6 +183,26 @@ class AgentPolicy(_Strict):
         description="Overrides the top-level enforcement_mode for this agent. Unset: the "
         "first value set along the inherits chain, else the top-level value.",
     )
+    rate_limit: str | None = Field(
+        default=None,
+        strict=True,
+        description="Sliding-window limit applied to each tool separately, per tenant, "
+        "session and agent (e.g. '20/minute', '100/hour').",
+    )
+    max_consecutive_identical_calls: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+        description="Block a call that repeats the previous call of the session (same tool, "
+        "same arguments) more than this many times in a row. 0 or unset: off.",
+    )
+    tool_limits: dict[str, CallLimits] = Field(
+        default_factory=dict,
+        description="Tool glob -> limits. Filled from the rate_limit and "
+        "max_consecutive_identical_calls keys under arguments.<tool-glob>.",
+    )
+
+    _check = field_validator("rate_limit")(_check_rate)
 
     @field_validator("inherits", "allow", "deny", "require_approval", mode="before")
     @classmethod
@@ -122,6 +210,42 @@ class AgentPolicy(_Strict):
         if isinstance(value, str):
             return [value]
         return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _split_tool_limits(cls, data: Any) -> Any:
+        """Move scalar ``rate_limit`` / ``max_consecutive_identical_calls`` out of ``arguments``."""
+        if not isinstance(data, dict) or not isinstance(data.get("arguments"), dict):
+            return data
+        arguments: dict[Any, Any] = {}
+        limits: dict[Any, Any] = {}
+        for glob, constraints in data["arguments"].items():
+            if not isinstance(constraints, dict):
+                arguments[glob] = constraints
+                continue
+            kept = {}
+            for key, value in constraints.items():
+                if key in _LIMIT_KEYS and not isinstance(value, dict):
+                    limits.setdefault(glob, {})[key] = value
+                else:
+                    kept[key] = value
+            arguments[glob] = kept
+        if not limits:
+            return data
+        explicit = data.get("tool_limits") or {}
+        if not isinstance(explicit, dict):
+            return data  # let field validation report the type error
+        for glob, values in explicit.items():
+            if glob in limits and isinstance(values, dict):
+                clash = set(limits[glob]) & set(values)
+                if clash:
+                    raise ValueError(
+                        f"{sorted(clash)} for '{glob}' is set both under arguments and tool_limits"
+                    )
+                limits[glob] = {**values, **limits[glob]}
+            else:
+                limits[glob] = values
+        return {**data, "arguments": arguments, "tool_limits": limits}
 
 
 class CustomPattern(_Strict):
@@ -137,6 +261,26 @@ class InjectionConfig(_Strict):
     action: Literal["warn", "block"] = "block"
     threshold: float = Field(default=0.7, ge=0.0, le=1.0)
     extra_patterns: list[CustomPattern] = Field(default_factory=list)
+    classifier_min_score: float = Field(
+        default=0.30,
+        ge=0.0,
+        le=1.0,
+        description="With a classifier plugged in: heuristic scores in "
+        "[classifier_min_score, threshold) are escalated to it. 0.0 sends every payload.",
+    )
+    classifier_combine: Literal["max", "noisy_or"] = Field(
+        default="max",
+        description="How the classifier score joins the heuristic score: max(h, c), or "
+        "noisy_or 1 - (1 - h)(1 - c).",
+    )
+    classifier_timeout_seconds: float = Field(
+        default=5.0, gt=0, description="Longest one classifier call may take."
+    )
+    classifier_on_error: Literal["block", "warn"] = Field(
+        default="block",
+        description="When the classifier raises or times out: block scores the payload as a "
+        "certain injection (fail closed); warn keeps the heuristic score and logs it.",
+    )
 
 
 DEFAULT_INPUT_DETECTORS: tuple[str, ...] = (

@@ -21,6 +21,10 @@ checked by path with :meth:`PolicyEngine.evaluate_skill`, which follows
 Agents that are not listed in the config are evaluated with the policy of
 ``default_agent``. If that agent is not defined either, only
 ``default_action`` applies.
+
+Rate and loop limits (``rate_limit``, ``max_consecutive_identical_calls``) are
+resolved here by :meth:`PolicyEngine.call_limits` and enforced by the stateful
+:class:`mcp_rbac_gateway.limiter.CallLimiter`.
 """
 
 from __future__ import annotations
@@ -33,10 +37,24 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Any
 
-from .config import AgentPolicy, ArgumentConstraint, EnforcementMode, SentinelConfig
+from .config import (
+    AgentPolicy,
+    ArgumentConstraint,
+    CallLimits,
+    EnforcementMode,
+    SentinelConfig,
+    parse_rate_limit,
+)
 from .models import PolicyAction, PolicyDecision
 
-__all__ = ["EffectivePolicy", "PolicyEngine", "as_text", "compile_regex", "match_any"]
+__all__ = [
+    "EffectivePolicy",
+    "PolicyEngine",
+    "ResolvedLimits",
+    "as_text",
+    "compile_regex",
+    "match_any",
+]
 
 
 def match_any(name: str, patterns: Iterable[str]) -> str | None:
@@ -83,6 +101,30 @@ class EffectivePolicy:
     skill_deny: list[str] = field(default_factory=list)
     enforcement_mode: EnforcementMode | None = None
     """The first ``enforcement_mode`` set along the chain; None means the top-level one."""
+    rate_limit: tuple[str, str] | None = None
+    """``(value, rule)`` of the nearest agent in the chain that sets ``rate_limit``."""
+    max_consecutive_identical_calls: tuple[int, str] | None = None
+    tool_limits: list[tuple[str, str, CallLimits]] = field(default_factory=list)
+    """``(source agent, tool glob, limits)`` in chain order."""
+
+
+@dataclass(frozen=True)
+class ResolvedLimits:
+    """The rate and loop limits that apply to one ``(agent, tool)``.
+
+    ``rate`` is ``(calls, window_seconds)``; None means no limit. Each ``*_rule``
+    names the config key the limit came from, for audit reasons.
+    """
+
+    rate: tuple[int, float] | None = None
+    rate_text: str | None = None
+    rate_rule: str | None = None
+    max_identical: int | None = None
+    loop_rule: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.rate is not None or self.max_identical is not None
 
 
 class PolicyEngine:
@@ -91,6 +133,7 @@ class PolicyEngine:
     def __init__(self, config: SentinelConfig) -> None:
         self.config = config
         self._cache: dict[str, EffectivePolicy] = {}
+        self._limits_cache: dict[tuple[str, str], ResolvedLimits] = {}
 
     def resolve_agent(self, agent_id: str | None) -> str:
         """Map an incoming identity to the name of the policy that governs it."""
@@ -126,12 +169,63 @@ class PolicyEngine:
         out.skill_deny.extend(agent.skills.deny)
         if out.enforcement_mode is None:
             out.enforcement_mode = agent.enforcement_mode
+        if out.rate_limit is None and agent.rate_limit is not None:
+            out.rate_limit = (agent.rate_limit, f"agents.{name}.rate_limit")
+        if out.max_consecutive_identical_calls is None and (
+            agent.max_consecutive_identical_calls is not None
+        ):
+            out.max_consecutive_identical_calls = (
+                agent.max_consecutive_identical_calls,
+                f"agents.{name}.max_consecutive_identical_calls",
+            )
+        out.tool_limits.extend((name, glob, lim) for glob, lim in agent.tool_limits.items())
         for parent in agent.inherits:
             self._flatten(parent, out, seen)
 
     def enforcement_mode(self, agent_id: str | None) -> EnforcementMode:
         """``enforce`` or ``shadow`` for this agent (per-agent override, else top level)."""
         return self.effective_policy(agent_id).enforcement_mode or self.config.enforcement_mode
+
+    def call_limits(self, agent_id: str | None, tool: str) -> ResolvedLimits:
+        """The rate and loop limits for ``tool`` under ``agent_id``'s policy.
+
+        For each limit, the first ``arguments.<tool-glob>`` entry (nearest agent
+        in the inheritance chain first) that matches ``tool`` and sets it wins;
+        otherwise the agent-level value applies. ``rate_limit: unlimited`` and
+        ``max_consecutive_identical_calls: 0`` switch a limit off.
+        """
+        name = self.resolve_agent(agent_id)
+        cached = self._limits_cache.get((name, tool))
+        if cached is not None:
+            return cached
+        policy = self.effective_policy(name)
+        rate = policy.rate_limit
+        loop = policy.max_consecutive_identical_calls
+        rate_set = loop_set = False
+        for source, glob, limits in policy.tool_limits:
+            if not fnmatchcase(tool, glob):
+                continue
+            where = f"agents.{source}.arguments[{glob}]"
+            if not rate_set and limits.rate_limit is not None:
+                rate, rate_set = (limits.rate_limit, f"{where}.rate_limit"), True
+            if not loop_set and limits.max_consecutive_identical_calls is not None:
+                loop = (
+                    limits.max_consecutive_identical_calls,
+                    f"{where}.max_consecutive_identical_calls",
+                )
+                loop_set = True
+        parsed = parse_rate_limit(rate[0]) if rate else None
+        resolved = ResolvedLimits(
+            rate=parsed,
+            rate_text=rate[0] if rate and parsed else None,
+            rate_rule=rate[1] if rate and parsed else None,
+            max_identical=loop[0] if loop and loop[0] > 0 else None,
+            loop_rule=loop[1] if loop and loop[0] > 0 else None,
+        )
+        if len(self._limits_cache) >= 4096:
+            self._limits_cache.clear()
+        self._limits_cache[(name, tool)] = resolved
+        return resolved
 
     # ------------------------------------------------------------------ checks
 

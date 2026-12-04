@@ -297,7 +297,7 @@ class MessageInterceptor:
             return msg
         if "method" in msg:
             if msg.get("method") == "notifications/tasks" and isinstance(msg.get("params"), dict):
-                return {**msg, "params": self._filter_task(msg["params"])[0]}
+                return {**msg, "params": (await self._filter_task(msg["params"]))[0]}
             return msg  # other notifications and server->client requests
         if "id" not in msg:
             return msg
@@ -346,9 +346,9 @@ class MessageInterceptor:
         redacted = self.sentinel.scanner.redact({**result, "skills": visible}, direction="output")
         return {**msg, "result": redacted.payload}
 
-    def _filter_task(self, task: JSON) -> tuple[JSON, ResultCheck]:
+    async def _filter_task(self, task: JSON) -> tuple[JSON, ResultCheck]:
         """Redact and injection-check a Task object (``tasks/get`` result or notification)."""
-        check = self.sentinel.check_result(task, agent_id=self.agent)
+        check = await self.sentinel.check_result_async(task, agent_id=self.agent)
         payload = check.payload if isinstance(check.payload, dict) else task
         if check.blocked:
             text = f"{BLOCK_PREFIX} Task output withheld: {check.reason}"
@@ -385,7 +385,7 @@ class MessageInterceptor:
             if isinstance(nested.get("taskId"), str):
                 assert self.tasks is not None
                 self.tasks.add(nested["taskId"], verdict.agent_id, verdict.tool, nested.get("ttl"))
-        check = self.sentinel.check_result(result, agent_id=verdict.agent_id)
+        check = await self.sentinel.check_result_async(result, agent_id=verdict.agent_id)
         if check.blocked:
             await self._record(
                 verdict,
@@ -417,7 +417,7 @@ class MessageInterceptor:
         """``tools/call`` answered with ``resultType: "task"`` (tasks extension)."""
         verdict = pending.verdict
         task_id = handle.get("taskId")
-        payload, check = self._filter_task(handle)
+        payload, check = await self._filter_task(handle)
         if isinstance(task_id, str):
             assert self.tasks is not None
             self.tasks.add(task_id, verdict.agent_id, verdict.tool, handle.get("ttlMs"))
@@ -454,7 +454,7 @@ class MessageInterceptor:
         if method != "tasks/get":
             await self._record(verdict, pending.started, msg["id"], pending.meta)
             return msg
-        payload, check = self._filter_task(result)
+        payload, check = await self._filter_task(result)
         status = payload.get("status")
         if check.blocked:
             await self._record(
@@ -494,7 +494,7 @@ class MessageInterceptor:
         verdict = pending.verdict
         if "error" in msg:
             return msg
-        check = self.sentinel.check_result(msg.get("result"), agent_id=verdict.agent_id)
+        check = await self.sentinel.check_result_async(msg.get("result"), agent_id=verdict.agent_id)
         if check.blocked:
             await self._record(
                 verdict,

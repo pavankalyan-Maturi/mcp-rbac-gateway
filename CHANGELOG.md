@@ -7,7 +7,8 @@
 - New `enforcement_mode: enforce | shadow` (default `enforce`) at the top level of
   `sentinel.yaml`, overridable per agent with `agents.<name>.enforcement_mode`.
 - In shadow mode a call that would be blocked by policy (tools, arguments, methods,
-  skills), by the prompt-injection scanner (input or output) or by any other automatic
+  skills), by the prompt-injection scanner (input or output), by a rate limit
+  (`blocked_rate_limit`), by loop detection (`blocked_loop`) or by any other automatic
   block runs anyway. The audit trail gets a `shadow_blocked` row with the exact denial
   reason and matched rule (`labels.shadow_decision` names the would-be decision), next to
   the call's own row. Approval rules still apply and human decisions are never shadowed.
@@ -19,6 +20,40 @@
   shows a yellow shadow-mode panel and keeps these rows out of call and block counts.
   `check-policy` marks shadow denials as `deny (shadow)`.
 - No audit schema change: the would-be decision is stored in `labels`.
+
+### Per-agent rate limiting and runaway-loop detection
+
+- New optional `rate_limit` (`"20/minute"`, `"100/hour"`, `"5/10s"`) and
+  `max_consecutive_identical_calls` under `agents.<name>`, and the same two keys under
+  `agents.<name>.arguments.<tool-glob>` to override them for matching tools (`unlimited` /
+  `0` switch a limit off). Validated strictly at load time.
+- Rate limits are sliding windows counted per (tenant, session, agent, tool). Loop
+  detection compares each call with the previous one of the same session (or agent, when
+  there is no session) by tool and canonical JSON arguments.
+- New audit decisions `blocked_rate_limit` (retryable, with `retry_after_seconds` on
+  `CallVerdict` and `ToolDenial`) and `blocked_loop` (not retryable). Both count as blocks
+  in `report`, `summary()` and `query(blocked_only=True)`. No schema change: `decision` is
+  a text column. A 0.3 library reading a database that holds these rows will not know
+  the new values.
+- New `CallLimiter` (`sentinel.limiter`) and `PolicyEngine.call_limits()`.
+- `rate_limit` or `max_consecutive_identical_calls` with a scalar value inside
+  `arguments.<tool-glob>` is now a limit, not an argument name. A mapping there is still an
+  argument constraint, so existing configs keep their meaning.
+
+### Pluggable injection classifier
+
+- New runtime-checkable `InjectionClassifier` protocol (`async def classify(self, text)
+  -> float`) and `CallableClassifier` adapter for a plain async function. Pass either as
+  `Sentinel(..., classifier=...)` or `Scanner(..., classifier=...)`. No new dependencies.
+- Gray-zone escalation: heuristic scores in `[classifier_min_score, threshold)` (always,
+  when `classifier_min_score` is `0.0`) are sent to the classifier, and the scores are
+  combined with `classifier_combine: max | noisy_or`. New config:
+  `scanner.prompt_injection.classifier_min_score` (0.30), `classifier_combine` (`max`),
+  `classifier_timeout_seconds` (5.0), `classifier_on_error: block | warn` (`block`).
+- Classifier errors, timeouts and invalid scores fail closed by default and are recorded
+  as a `classifier_error` finding.
+- New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
+  `run_sync`; the proxies and `Sentinel.call` use the async form.
 
 ## 0.3.0 - unreleased
 

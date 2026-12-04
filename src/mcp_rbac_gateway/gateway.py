@@ -4,9 +4,11 @@ Both transports (the MCP proxy and the Python decorator) go through the same
 two calls, so a rule behaves identically no matter how a tool is reached:
 
 1. :meth:`Sentinel.check_call` - before the tool runs:
-   policy -> input redaction -> (optional) input injection scan -> approval.
-2. :meth:`Sentinel.check_result` - after the tool returns:
-   output redaction -> prompt-injection scoring.
+   policy -> input redaction -> (optional) input injection scan ->
+   rate/loop limits -> approval.
+2. :meth:`Sentinel.check_result` (or :meth:`Sentinel.check_result_async`) - after
+   the tool returns: output redaction -> prompt-injection scoring -> optional
+   classifier escalation for gray-zone scores.
 
 :meth:`Sentinel.record` then writes the outcome to the audit trail.
 """
@@ -35,10 +37,11 @@ from .hitl import (
     approver_from_config,
     store_from_config,
 )
+from .limiter import CallLimiter
 from .mcp import RequestMeta, TaskRegistry, param_header_map
 from .models import AuditDecision, CallVerdict, Finding, PolicyAction, ScanResult, ToolDenial
 from .policy import PolicyEngine, match_any
-from .scanner import Scanner
+from .scanner import CLASSIFIER_ERROR_DETECTOR, InjectionClassifier, Scanner
 from .sync import run_sync
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -96,6 +99,7 @@ class ToolBlockedError(PermissionError):
             self.reason,
             request_id=request_id,
             approval_id=self.verdict.approval_id if self.verdict else None,
+            retry_after_seconds=self.verdict.retry_after_seconds if self.verdict else None,
         )
 
 
@@ -125,10 +129,11 @@ class Sentinel:
         approver: Approver | None = None,
         audit: AuditLog | Literal[False] | None = None,
         broker: ApprovalBroker | None = None,
+        classifier: InjectionClassifier | Callable[[str], Awaitable[float]] | None = None,
     ) -> None:
         self.config = config or SentinelConfig()
         self.policy = PolicyEngine(self.config)
-        self.scanner = Scanner(self.config.scanner)
+        self.scanner = Scanner(self.config.scanner, classifier=classifier)
         self.broker = broker or ApprovalBroker(
             store_from_config(self.config.hitl, self.config.audit.path)
         )
@@ -146,6 +151,7 @@ class Sentinel:
         self.tool_annotations: dict[str, dict[str, Any]] = {}
         self.tool_param_headers: dict[str, dict[str, tuple[str, ...]]] = {}
         self.tasks = TaskRegistry(default_ttl=self.config.tasks.ttl_seconds)
+        self.limiter = CallLimiter(self.policy)
 
     @classmethod
     def from_yaml(cls, path: str | os.PathLike[str], **kwargs: Any) -> Sentinel:
@@ -225,6 +231,11 @@ class Sentinel:
         if self.config.scanner.scan_inputs_for_injection and inj.action == "block":
             if self.scanner.is_injection(self.scanner.scan_input(raw_args).injection_score):
                 return None
+        ctx = current_call_context() or CallContext()
+        if self.limiter.check(
+            agent, tool, raw_args, tenant_id=ctx.tenant_id, session_id=ctx.session_id, consume=False
+        ):
+            return None
         return self.gate.approval_reason(tool, raw_args, decision, self.tool_annotations.get(tool))
 
     @staticmethod
@@ -344,6 +355,11 @@ class Sentinel:
             )
 
         inj = self.config.scanner.prompt_injection
+        if self.config.scanner.scan_inputs_for_injection and self.scanner.wants_classifier(
+            scan.injection_score
+        ):
+            await self.scanner.escalate(scan)
+            findings = list(scan.findings)
         if (
             self.config.scanner.scan_inputs_for_injection
             and inj.action == "block"
@@ -353,9 +369,25 @@ class Sentinel:
                 agent_id=agent,
                 tool=tool,
                 decision=AuditDecision.BLOCKED_INJECTION,
-                reason=f"possible prompt injection in arguments (score {scan.injection_score:.2f})",
+                reason=_classifier_failure(scan, "arguments")
+                or f"possible prompt injection in arguments (score {scan.injection_score:.2f})",
                 arguments=safe_args,
                 findings=findings,
+            )
+
+        limit_ctx = ctx
+        hit = self.limiter.check(
+            agent, tool, raw_args, tenant_id=limit_ctx.tenant_id, session_id=limit_ctx.session_id
+        )
+        if hit is not None:
+            return CallVerdict(
+                agent_id=agent,
+                tool=tool,
+                decision=hit.decision,
+                reason=hit.reason,
+                arguments=safe_args,
+                findings=findings,
+                retry_after_seconds=hit.retry_after_seconds,
             )
 
         reason = self.gate.approval_reason(
@@ -538,15 +570,36 @@ class Sentinel:
     def check_result(self, result: Any, *, agent_id: str | None = None) -> ResultCheck:
         """Redact and score a tool result.
 
+        A gray-zone score is escalated to the plugged-in classifier through
+        :func:`run_sync`. Called from inside a running event loop, that blocks
+        the loop until the classifier answers (at most
+        ``classifier_timeout_seconds``), and the classifier runs on a separate
+        loop in a worker thread. Async code should use :meth:`check_result_async`.
+
         Pass ``agent_id`` so that ``enforcement_mode: shadow`` applies: an
         output that would be withheld is returned (redacted) with
         ``shadow_reason`` set, and :meth:`record` writes a ``shadow_blocked`` row.
         """
         scan: ScanResult = self.scanner.scan_output(result)
+        if self.scanner.wants_classifier(scan.injection_score):
+            scan = run_sync(lambda: self.scanner.escalate(scan))
+        return self._result_check(scan, agent_id)
+
+    async def check_result_async(self, result: Any, *, agent_id: str | None = None) -> ResultCheck:
+        """:meth:`check_result` that awaits the classifier instead of blocking."""
+        scan: ScanResult = self.scanner.scan_output(result)
+        await self.scanner.escalate(scan)
+        return self._result_check(scan, agent_id)
+
+    def _result_check(self, scan: ScanResult, agent_id: str | None = None) -> ResultCheck:
         inj = self.config.scanner.prompt_injection
+        if not self.scanner.is_injection(scan.injection_score):
+            warn = _classifier_error(scan)
+            if warn is not None:
+                logger.warning("injection classifier failed on tool output: %s", warn)
         if self.scanner.is_injection(scan.injection_score):
             detectors = sorted({f.detector for f in scan.injection_findings})
-            reason = (
+            reason = _classifier_failure(scan, "tool output") or (
                 f"possible prompt injection in tool output "
                 f"(score {scan.injection_score:.2f}: {', '.join(detectors)})"
             )
@@ -792,7 +845,7 @@ class Sentinel:
                 context=ctx,
             )
             raise
-        check = self.check_result(result, agent_id=verdict.agent_id)
+        check = await self.check_result_async(result, agent_id=verdict.agent_id)
         latency = (time.perf_counter() - started) * 1000
         if check.blocked:
             await self.record(
@@ -1091,3 +1144,18 @@ class Sentinel:
     def close(self) -> None:
         if self.audit is not None:
             self.audit.close()
+
+
+def _classifier_error(scan: ScanResult) -> str | None:
+    for finding in scan.findings:
+        if finding.detector == CLASSIFIER_ERROR_DETECTOR:
+            return finding.excerpt or "unknown error"
+    return None
+
+
+def _classifier_failure(scan: ScanResult, where: str) -> str | None:
+    """The block reason when the classifier failed and ``classifier_on_error`` is block."""
+    for finding in scan.findings:
+        if finding.detector == CLASSIFIER_ERROR_DETECTOR and finding.score > 0:
+            return f"injection classifier failed on {where} ({finding.excerpt}); failing closed"
+    return None

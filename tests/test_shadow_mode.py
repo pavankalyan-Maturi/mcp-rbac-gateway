@@ -323,3 +323,65 @@ async def test_stdio_proxy_shadow(tmp_path: Path) -> None:
     assert ("read_file", AuditDecision.SHADOW_BLOCKED) in decisions
     assert ("fetch_page", AuditDecision.SHADOW_BLOCKED) in decisions
     assert all(d is not AuditDecision.BLOCKED_POLICY for _, d in decisions)
+
+
+# ------------------------------------------------------- rate limits and loops
+
+
+async def test_enforce_mode_rate_limit_and_loop_block(tmp_path: Path) -> None:
+    cfg = shadow_config(tmp_path, top="enforce")
+    cfg.agents["guest"].rate_limit = "2/minute"
+    cfg.agents["researcher"].max_consecutive_identical_calls = 1
+    s = Sentinel(cfg)
+    for _ in range(2):
+        assert (await s.check_call("guest", "read_file", {"path": str(_)})).allowed
+    limited = await s.check_call("guest", "read_file", {"path": "x"})
+    assert limited.decision is AuditDecision.BLOCKED_RATE_LIMIT and not limited.allowed
+    assert (await s.check_call("researcher", "echo", {"a": 1})).allowed
+    looped = await s.check_call("researcher", "echo", {"a": 1})
+    assert looped.decision is AuditDecision.BLOCKED_LOOP and not looped.allowed
+    s.close()
+
+
+async def test_shadow_rate_limit_runs_and_is_audited(tmp_path: Path) -> None:
+    cfg = shadow_config(tmp_path)
+    cfg.agents["guest"].rate_limit = "2/minute"
+    s = Sentinel(cfg)
+    results = [await s.call("read_file", {"path": str(i)}, _ok, agent_id="guest") for i in range(3)]
+    assert results == ["ok", "ok", "ok"]
+    assert rows(s) == [
+        AuditDecision.ALLOWED,
+        AuditDecision.ALLOWED,
+        AuditDecision.SHADOW_BLOCKED,
+        AuditDecision.ALLOWED,
+    ]
+    assert s.audit is not None
+    shadow = s.audit.query(decision=AuditDecision.SHADOW_BLOCKED)[0]
+    assert shadow.labels["shadow_decision"] == "blocked_rate_limit"
+    assert shadow.reason.startswith("rate limit 2/minute for tool 'read_file'")
+    assert shadow.reason.endswith("(agents.guest.rate_limit)")
+    summary = s.audit.summary()
+    assert summary.shadow_blocked == 1 and summary.total == 3
+    assert all(a.blocked == 0 for a in summary.agents)
+    s.close()
+
+
+async def test_shadow_loop_runs_and_is_audited(tmp_path: Path) -> None:
+    cfg = shadow_config(tmp_path)
+    cfg.agents["guest"].max_consecutive_identical_calls = 2
+    s = Sentinel(cfg)
+    for _ in range(3):
+        assert await s.call("echo", {"msg": "again"}, _ok, agent_id="guest") == "ok"
+    assert rows(s)[-2:] == [AuditDecision.SHADOW_BLOCKED, AuditDecision.ALLOWED]
+    assert s.audit is not None
+    shadow = s.audit.query(decision=AuditDecision.SHADOW_BLOCKED)[0]
+    assert shadow.labels["shadow_decision"] == "blocked_loop"
+    assert "agents.guest.max_consecutive_identical_calls" in shadow.reason
+    s.close()
+
+
+def test_rate_limit_and_loop_are_shadowable() -> None:
+    assert AuditDecision.BLOCKED_RATE_LIMIT.is_shadowable
+    assert AuditDecision.BLOCKED_LOOP.is_shadowable
+    assert not AuditDecision.DENIED_BY_HUMAN.is_shadowable
+    assert not AuditDecision.SHADOW_BLOCKED.is_block
