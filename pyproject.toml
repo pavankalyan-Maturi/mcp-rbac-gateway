@@ -37,7 +37,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-server = ["fastapi>=0.110", "uvicorn>=0.29"]
+# opentelemetry-api 1.46 changed get_logger(); FastAPI 0.165's request telemetry still
+# calls the old signature and every request fails with a 500. Drop the cap once FastAPI
+# supports 1.46.
+server = ["fastapi>=0.110", "uvicorn>=0.29", "opentelemetry-api<1.46"]
 langgraph = ["langgraph>=0.2", "langchain-core>=0.3"]
 redis = ["redis>=5.0"]
 postgres = ["psycopg[binary,pool]>=3.1"]
@@ -46,6 +49,7 @@ dev = [
     "pytest-asyncio>=0.23",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "opentelemetry-api<1.46",
     "mypy>=1.10",
     "ruff>=0.5",
     "types-PyYAML",
