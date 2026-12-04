@@ -87,6 +87,7 @@ __all__ = [
     "AuditSummary",
     "ChainBreak",
     "ChainVerificationResult",
+    "ShadowStats",
     "ToolStats",
     "create_audit_router",
 ]
@@ -208,8 +209,18 @@ class AgentStats(BaseModel):
     approvals: int
 
 
+class ShadowStats(BaseModel):
+    """Calls that ``enforcement_mode: shadow`` let through, grouped by would-be block."""
+
+    agent_id: str
+    tool: str
+    would_be: str = Field(description="The decision enforce mode would have made.")
+    reason: str = Field(description="The exact denial reason, including the matched rule.")
+    count: int
+
+
 class AuditSummary(BaseModel):
-    total: int
+    total: int = Field(description="Calls. Approval requests and shadow_blocked rows are not.")
     by_decision: dict[str, int]
     agents: list[AgentStats]
     tools: list[ToolStats]
@@ -217,6 +228,14 @@ class AuditSummary(BaseModel):
     injections: int
     first_ts: float | None
     last_ts: float | None
+    shadow_blocked: int = Field(
+        default=0,
+        description="Would-be blocks let through by shadow mode. Not counted in any "
+        "'blocked' figure, since those calls ran.",
+    )
+    shadow: list[ShadowStats] = Field(
+        default_factory=list, description="shadow_blocked rows grouped, most frequent first."
+    )
 
 
 class ChainBreak(BaseModel):
@@ -589,8 +608,8 @@ class AuditLog:
     ) -> AuditSummary:
         where, params = self._where(agent_id=agent_id, since=since, tenant_id=tenant_id)
         rows = self._fetch(
-            f"SELECT agent_id, tool, decision, latency_ms, redactions, injection_score, ts "
-            f"FROM events {where}",
+            f"SELECT agent_id, tool, decision, reason, latency_ms, redactions, injection_score, "
+            f"labels, ts FROM events {where}",
             params,
         )
         by_decision: dict[str, int] = {}
@@ -600,12 +619,25 @@ class AuditLog:
         redactions = injections = 0
         blocked_values = {d.value for d in AuditDecision if d.is_block}
         requested = AuditDecision.PENDING_APPROVAL.value
+        shadow_value = AuditDecision.SHADOW_BLOCKED.value
+        shadow: dict[tuple[str, str, str, str], int] = {}
         calls = 0
         for r in rows:
             decision = r["decision"]
             by_decision[decision] = by_decision.get(decision, 0) + 1
             if decision == requested:
                 continue  # an approval request, not a separate call
+            if decision == shadow_value:
+                # A would-be block; the call itself has its own row.
+                labels = _as_dict(_loads(r["labels"])) or {}
+                key = (
+                    r["agent_id"],
+                    r["tool"],
+                    str(labels.get("shadow_decision", "")),
+                    r["reason"],
+                )
+                shadow[key] = shadow.get(key, 0) + 1
+                continue
             calls += 1
             blocked = decision in blocked_values
             a = agents.setdefault(
@@ -648,6 +680,11 @@ class AuditLog:
             injections=injections,
             first_ts=min(ts_values) if ts_values else None,
             last_ts=max(ts_values) if ts_values else None,
+            shadow_blocked=sum(shadow.values()),
+            shadow=[
+                ShadowStats(agent_id=a, tool=t, would_be=w, reason=why, count=n)
+                for (a, t, w, why), n in sorted(shadow.items(), key=lambda kv: (-kv[1], kv[0]))
+            ],
         )
 
     def verify_chain(
@@ -838,6 +875,15 @@ class AuditLog:
 
 def _as_dict(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
+
+
+def _loads(text: str | None) -> Any:
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
 
 
 # --------------------------------------------------------------------- HTTP API

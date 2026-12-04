@@ -22,6 +22,7 @@ __all__ = [
     "AuditConfig",
     "CallLimits",
     "CustomPattern",
+    "EnforcementMode",
     "HitlConfig",
     "InjectionConfig",
     "NameRules",
@@ -33,6 +34,10 @@ __all__ = [
     "load_config",
     "parse_rate_limit",
 ]
+
+
+EnforcementMode = Literal["enforce", "shadow"]
+"""``enforce`` blocks denied calls; ``shadow`` logs them as ``shadow_blocked`` and lets them run."""
 
 
 class _Strict(BaseModel):
@@ -172,6 +177,11 @@ class AgentPolicy(_Strict):
     token_env: str | None = Field(
         default=None,
         description="Environment variable holding this agent's bearer token (HTTP proxy only).",
+    )
+    enforcement_mode: EnforcementMode | None = Field(
+        default=None,
+        description="Overrides the top-level enforcement_mode for this agent. Unset: the "
+        "first value set along the inherits chain, else the top-level value.",
     )
     rate_limit: str | None = Field(
         default=None,
@@ -469,6 +479,12 @@ class SentinelConfig(_Strict):
     default_action: Literal["allow", "deny"] = Field(
         default="deny",
         description="What happens to a tool that no allow/deny rule mentions.",
+    )
+    enforcement_mode: EnforcementMode = Field(
+        default="enforce",
+        description="enforce: denied calls are blocked. shadow: calls that policy, the "
+        "injection scanner or a rate limit would block are written to the audit trail as "
+        "shadow_blocked and allowed to run. Use it to trial a new policy on live traffic.",
     )
     agents: dict[str, AgentPolicy] = Field(default_factory=dict)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)

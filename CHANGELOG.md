@@ -2,6 +2,25 @@
 
 ## 0.4.0 - unreleased
 
+### Policy shadow mode
+
+- New `enforcement_mode: enforce | shadow` (default `enforce`) at the top level of
+  `sentinel.yaml`, overridable per agent with `agents.<name>.enforcement_mode`.
+- In shadow mode a call that would be blocked by policy (tools, arguments, methods,
+  skills), by the prompt-injection scanner (input or output), by a rate limit
+  (`blocked_rate_limit`), by loop detection (`blocked_loop`) or by any other automatic
+  block runs anyway. The audit trail gets a `shadow_blocked` row with the exact denial
+  reason and matched rule (`labels.shadow_decision` names the would-be decision), next to
+  the call's own row. Approval rules still apply and human decisions are never shadowed.
+- `CallVerdict.shadow_decision` / `shadow_reason` and `ResultCheck.shadow_reason`;
+  `check_result()` takes `agent_id=` (needed for output shadowing).
+- New `AuditDecision.SHADOW_BLOCKED` (not an `is_block` decision) and
+  `AuditDecision.is_shadowable`.
+- `AuditSummary.shadow_blocked` and `AuditSummary.shadow`; `mcp-rbac-gateway report`
+  shows a yellow shadow-mode panel and keeps these rows out of call and block counts.
+  `check-policy` marks shadow denials as `deny (shadow)`.
+- No audit schema change: the would-be decision is stored in `labels`.
+
 ### Per-agent rate limiting and runaway-loop detection
 
 - New optional `rate_limit` (`"20/minute"`, `"100/hour"`, `"5/10s"`) and

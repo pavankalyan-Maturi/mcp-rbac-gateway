@@ -37,7 +37,14 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Any
 
-from .config import AgentPolicy, ArgumentConstraint, CallLimits, SentinelConfig, parse_rate_limit
+from .config import (
+    AgentPolicy,
+    ArgumentConstraint,
+    CallLimits,
+    EnforcementMode,
+    SentinelConfig,
+    parse_rate_limit,
+)
 from .models import PolicyAction, PolicyDecision
 
 __all__ = [
@@ -92,6 +99,8 @@ class EffectivePolicy:
     method_deny: list[str] = field(default_factory=list)
     skill_allow: list[str] = field(default_factory=list)
     skill_deny: list[str] = field(default_factory=list)
+    enforcement_mode: EnforcementMode | None = None
+    """The first ``enforcement_mode`` set along the chain; None means the top-level one."""
     rate_limit: tuple[str, str] | None = None
     """``(value, rule)`` of the nearest agent in the chain that sets ``rate_limit``."""
     max_consecutive_identical_calls: tuple[int, str] | None = None
@@ -158,6 +167,8 @@ class PolicyEngine:
         out.method_deny.extend(agent.methods.deny)
         out.skill_allow.extend(agent.skills.allow)
         out.skill_deny.extend(agent.skills.deny)
+        if out.enforcement_mode is None:
+            out.enforcement_mode = agent.enforcement_mode
         if out.rate_limit is None and agent.rate_limit is not None:
             out.rate_limit = (agent.rate_limit, f"agents.{name}.rate_limit")
         if out.max_consecutive_identical_calls is None and (
@@ -170,6 +181,10 @@ class PolicyEngine:
         out.tool_limits.extend((name, glob, lim) for glob, lim in agent.tool_limits.items())
         for parent in agent.inherits:
             self._flatten(parent, out, seen)
+
+    def enforcement_mode(self, agent_id: str | None) -> EnforcementMode:
+        """``enforce`` or ``shadow`` for this agent (per-agent override, else top level)."""
+        return self.effective_policy(agent_id).enforcement_mode or self.config.enforcement_mode
 
     def call_limits(self, agent_id: str | None, tool: str) -> ResolvedLimits:
         """The rate and loop limits for ``tool`` under ``agent_id``'s policy.

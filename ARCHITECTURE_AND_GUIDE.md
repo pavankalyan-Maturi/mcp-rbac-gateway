@@ -283,6 +283,19 @@ The trade-off is that the state is per process: behind a load balancer, each rep
 its own traffic. That is enough to stop a runaway agent, which is the goal; a shared quota
 would need an external store such as Redis.
 
+**Shadow mode.** `enforcement_mode: enforce | shadow` is set at the top level and can be
+overridden per agent (the first value along the `inherits` chain wins, else the top-level
+one). `PolicyEngine.enforcement_mode(agent)` resolves it. In shadow mode `Sentinel` runs
+every check as usual, then turns an automatic block (`AuditDecision.is_shadowable`: any
+`is_block` decision except `denied_by_human` and `approval_timeout`) into an allowed
+verdict that carries `shadow_decision` and `shadow_reason`. This happens in one place
+after `check_call` and `check_method`, so a new kind of block (a rate limit, say) is
+covered without touching the shadow code. `check_result(result, agent_id=...)` does the
+same for output that would be withheld, setting `ResultCheck.shadow_reason`.
+`Sentinel.record()` turns either into a `shadow_blocked` row (exact reason, with
+`labels.shadow_decision`) written before the call's own row. Approval rules still apply,
+and a shadow agent's `tools/list` is not filtered.
+
 ### 2.2 The reverse proxy: stdio, Streamable HTTP and stateless HTTP
 
 **Files:** `proxy.py`, `mcp.py`.
@@ -553,7 +566,8 @@ The router is protected:
 **One row per decision.** `AuditLog` writes one row to an `events` table for each call:
 allowed, blocked by policy, blocked for injection, approved, denied by a human, timed out,
 or errored. A call that needed approval also gets a `pending_approval` row first, linked
-by `approval_id`. The columns are:
+by `approval_id`, and a call that shadow mode let through gets a `shadow_blocked` row
+with the reason it would have been blocked. The columns are:
 
 | Columns | Content |
 | --- | --- |
@@ -596,12 +610,15 @@ by `approval_id`. The columns are:
   rows arrive.
 - `AuditLog.summary()` computes totals by decision, per-agent counts (calls, blocked,
   approvals), per-tool counts with average and p95 latency, and redaction and injection
-  totals.
+  totals. `shadow_blocked` and `shadow` (grouped would-be blocks) are separate fields;
+  shadow rows never add to `total` or any `blocked` count.
 - `create_audit_router(audit, require_scope=…)` serves `GET /audit` with the caller's
   tenant forced into every query.
 
 **The CLI dashboard.** `mcp-rbac-gateway report` renders `summary()` with Rich:
 
+- a yellow warning panel for `shadow_blocked` rows, grouped by agent, tool, would-be
+  decision and reason, kept out of every block count,
 - decision counts with share bars,
 - per-agent and per-tool tables, the tool table with latency,
 - the most recent events.
