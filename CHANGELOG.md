@@ -36,6 +36,24 @@
 - New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
   `run_sync`; the proxies and `Sentinel.call` use the async form.
 
+### Distributed stores (`[redis]` and `[postgres]` extras)
+
+- New extras: `redis = ["redis>=5.0"]` and `postgres = ["psycopg[binary,pool]>=3.1"]`.
+  Core dependencies are unchanged, and the client libraries are imported only when a
+  store that needs them is created.
+- `RedisApprovalStore`: first-writer-wins `resolve()` and `expire()` as Lua scripts;
+  `wait_for_change()` wakes on Redis pub/sub.
+- `PostgresApprovalStore`: `resolve()` is `UPDATE ... WHERE status = 'pending'`;
+  `pg_notify` in the same transaction, and `wait_for_change()` listens with
+  `LISTEN/NOTIFY`.
+- `hitl.store: redis | postgres` with `hitl.store_url`.
+- `TaskRegistry` keeps its records in a new `TaskStore` protocol: `MemoryTaskStore` (the
+  default, the 0.3 behaviour) or `RedisTaskStore`. With `tasks.store: redis`,
+  `tasks/get|update|cancel` ownership works across load-balanced replicas without sticky
+  routing.
+- `Sentinel(task_store=...)`, and `Sentinel.close()` now also closes the approval and task
+  stores it built from its config.
+
 ### Tamper-evident audit hash chain
 
 - New `audit.tamper_evident` (default `false`) and `audit.signing_key_env`. When on, each

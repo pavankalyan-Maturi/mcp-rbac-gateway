@@ -100,12 +100,12 @@ clean):
 | `limiter.py` | `CallLimiter`: sliding-window rate limits and runaway-loop detection, keyed by tenant, session and agent. In memory, thread-safe. |
 | `scanner.py` | `Scanner`: redaction detectors and prompt-injection heuristics. Pure functions, no I/O. |
 | `hitl.py` | `ApprovalGate` (does this call need a human?), approvers (CLI, webhook, API, callback, auto), `ApprovalBroker` (waiting and deciding), router factory. |
-| `approvals.py` | `ApprovalRequest`/`ApprovalResponse` models and the `ApprovalStore` protocol with memory and SQLite stores. |
+| `approvals.py` | `ApprovalRequest`/`ApprovalResponse` models and the `ApprovalStore` protocol with memory, SQLite, Redis and Postgres stores. |
 | `audit.py` | `AuditLog`: the SQLite audit trail, schema migrations, queries, summary, optional batched writer. |
 | `api.py` | FastAPI routes for `/audit` and `/approvals`. It is separate from the other modules because FastAPI must resolve its annotations at runtime. |
 | `gateway.py` | `Sentinel`: wires everything together. `check_call`, `check_result`, `call`, `call_sync`, `resume_call`, `record`, `visible_tools`, `needs_approval`. |
 | `proxy.py` | `MessageInterceptor` (JSON-RPC inspection), `StdioProxy`, `HttpProxy`, `StatelessHttpProxy`, `DualHttpProxy`, and the `guard` decorator. |
-| `mcp.py` | MCP 2026-07-28 protocol details: `_meta` parsing, routing-header encoding, the task registry, `skill://` paths. |
+| `mcp.py` | MCP 2026-07-28 protocol details: `_meta` parsing, routing-header encoding, the task registry and its `TaskStore` (memory or Redis), `skill://` paths. |
 | `context.py` | `CallContext` and `call_context()`: tenant, session, tool-call id and trace context, carried in a context variable. |
 | `models.py` | Shared models: `PolicyDecision`, `CallVerdict`, `AuditDecision`, `Finding`, `ToolDenial`. |
 | `sync.py` | `run_sync`: runs async gateway code from sync code safely, even inside a running event loop. |
@@ -114,7 +114,9 @@ clean):
 
 Runtime dependencies are only `pydantic`, `pyyaml`, `typer` and `rich`. The FastAPI,
 uvicorn and httpx dependencies needed for HTTP proxying and the routers are in the
-`[server]` extra. The proxy speaks raw JSON-RPC 2.0 and does not depend on the MCP SDK.
+`[server]` extra. `redis` and `psycopg` are in the `[redis]` and `[postgres]` extras and
+are imported only when a Redis or Postgres store is created. The proxy speaks raw
+JSON-RPC 2.0 and does not depend on the MCP SDK.
 
 ### End-to-end request lifecycle
 
@@ -337,8 +339,10 @@ self-reported by the client, so it is recorded but never used for identity.
 remembers which agent and tool created each task. Later `tasks/get`, `tasks/update` and
 `tasks/cancel` requests, which carry only a `taskId`, are refused unless the same agent
 created the task (`tasks.bind_to_agent`). Task results get the same redaction and
-injection check as tool results. The registry is in memory and per process, so behind
-several replicas you should route on `Mcp-Name`.
+injection check as tool results. The registry keeps its records in a `TaskStore`. The
+default `MemoryTaskStore` is per process. With `tasks.store: redis`, every replica reads
+and writes the same `RedisTaskStore`, so a task created through one replica can be polled
+or cancelled through any other, with no sticky routing.
 
 **Identity.** The gateway has to know which agent is calling:
 
@@ -508,8 +512,19 @@ You can also pass any object with an `async request_approval(request)` method.
   audit log, with SQLite in WAL mode.
 - `resolve()` is one conditional `UPDATE … WHERE status = 'pending' AND expires_at > now`.
   Of two concurrent decisions exactly one wins, and the other gets `409`.
-- The `ApprovalStore` protocol has five methods, so a Postgres or Redis store is a small
-  class. The library ships no such store, to stay free of those dependencies.
+- For replicas on different hosts, `hitl.store: redis` and `hitl.store: postgres` share
+  the requests through a server:
+  - `RedisApprovalStore` keeps each request in a hash and runs `resolve()` as a Lua
+    script, so the check for `pending` and the write are one atomic step. The script
+    publishes the request id on a pub/sub channel.
+  - `PostgresApprovalStore` runs `resolve()` as one conditional `UPDATE`, and the same
+    transaction calls `pg_notify`, so the notification goes out only when the decision
+    commits.
+- Both add `wait_for_change(request_id, timeout)`. The broker calls it instead of
+  sleeping between store reads. One listener per event loop (a pub/sub connection or a
+  `LISTEN` connection) wakes the waiters for the ids it hears. A lost message costs at
+  most one poll interval, because the broker re-reads the store after every wait.
+- The `ApprovalStore` protocol has five methods, so another backend is a small class.
 
 **Pausing outside the gateway.** `check_call(..., wait=False)` returns at once with a
 `pending_approval` verdict and an `approval_id`. A host with its own durable pause
@@ -771,6 +786,7 @@ drive the apps in process through `httpx.ASGITransport`.
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |
 | **HTTP and stateless proxy integration** | `test_http_proxy.py` (10), `test_stateless_http.py` (25), `test_proxy_hooks.py` (7) | JSON and SSE modes, legacy SSE, batches, token auth, every routing-header check (missing, mismatched, base64, a smuggled tool name), `_meta` audited, task binding and poisoned task results, skill filtering and scanning, `Mcp-Param-*` headers following redaction, context and agent resolvers, fail-closed approval mounting, and dual-era dispatch. |
 | **CLI and examples** | `test_cli.py` (12), `test_examples.py` (5), `test_naming.py` (2) | `validate`, `check`, `report` (table and JSON), `init`, the LangGraph, FastAPI and multi-tenant examples end to end, and that no `mcp_sentinel` module ships. |
+| **Distributed stores** | `test_distributed_stores.py` | Redis and Postgres approval stores (on `fakeredis`, which runs the real Lua scripts, and on a SQLite-backed psycopg pool fake): first-writer-wins `resolve()` from 8 racing threads on 4 replicas, expiry, `wait_for_change` waking on another replica's decision and only for the matching id, a broker woken with a 30 s poll interval, NOTIFY sent only by the winner and only on commit, and task ownership across two replicas sharing a `RedisTaskStore` for `tasks/get`, `update` and `cancel`. Set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` to run the same tests against real servers. |
 | **Static typing** | `mypy src` (strict) | No implicit `Any`, every function typed, overloads for `on_block` return types. Not part of the pytest count. |
 
 ---
@@ -790,8 +806,9 @@ stateless revision makes each request self-contained:
 
 The trade-off is that headers and body can now disagree, which is a new attack surface.
 The gateway therefore validates the headers against the body and decides policy only on
-the body. Some state can't be removed entirely. Task ownership is kept in a per-process
-registry, so you either route task requests by `Mcp-Name` or turn the binding off.
+the body. Some state can't be removed entirely: task ownership and pending approvals.
+The gateway moves it into a shared store (`tasks.store: redis`, `hitl.store: redis` or
+`postgres`), so the replicas themselves stay stateless.
 
 **Q2. How does an approval pause a call without blocking the event loop or the other
 agents?**
@@ -804,8 +821,9 @@ replicas, the waiter also polls the shared store with backoff, from 50 ms up to 
 
 The costs of this design:
 
-- A decision made in another process is seen up to one poll interval late. A store with a
-  `wait_for_change` hook (Postgres `LISTEN/NOTIFY`) removes that delay.
+- With the SQLite store, a decision made in another process is seen up to one poll
+  interval late. The Redis and Postgres stores remove that delay with pub/sub and
+  `LISTEN/NOTIFY`.
 - A long wait still holds the HTTP request open.
 
 For waits of hours, use `wait=False` with `resume_call` and let the host's own checkpoint

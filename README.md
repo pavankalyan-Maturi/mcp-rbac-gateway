@@ -66,6 +66,8 @@ pip install mcp-rbac-gateway
 # extras
 pip install "mcp-rbac-gateway[server]"      # HTTP proxy + approval API (FastAPI, uvicorn)
 pip install "mcp-rbac-gateway[langgraph]"   # LangGraph example deps
+pip install "mcp-rbac-gateway[redis]"       # Redis approval and task stores (redis-py)
+pip install "mcp-rbac-gateway[postgres]"    # Postgres approval store (psycopg 3 + pool)
 ```
 
 
@@ -308,8 +310,9 @@ from the environment.
 | `scanner.scan_inputs_for_injection` | `false` | Also score arguments for injection. |
 | `scanner.strip_invisible` | `true` | Strip zero-width and Unicode tag characters from results. |
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
-| `hitl.store` | `memory` | Where pending approvals live: `memory` (this process) or `sqlite` (survives restarts, shared by every process using the file). |
+| `hitl.store` | `memory` | Where pending approvals live: `memory` (this process), `sqlite` (survives restarts, shared by every process using the file), or `redis` / `postgres` (shared by replicas on any host). |
 | `hitl.store_path` | `audit.path` | SQLite file for `store: sqlite`. |
+| `hitl.store_url` | - | `redis://…` or `postgresql://…` for `store: redis` / `postgres`. Use `${VAR}` for the password. |
 | `hitl.timeout_seconds` | `300` | After this, the call is blocked (`approval_timeout`). |
 | `hitl.tools` | `[]` | Tool globs that always need approval, for every agent. |
 | `hitl.rules` | `[]` | `{tool, when: {arg: regex}, reason}` for approval that depends on arguments. |
@@ -323,6 +326,7 @@ from the environment.
 | `audit.signing_key_env` | - | Env var holding an HMAC-SHA256 key for the chain. Unset: plain SHA-256. If named but not set, the audit log refuses to start. |
 | `tasks.bind_to_agent` | `true` | Only the agent whose `tools/call` created a task may get, update or cancel it. |
 | `tasks.ttl_seconds` | `3600` | How long the gateway remembers which agent owns a task. |
+| `tasks.store` / `store_url` | `memory` / - | `redis` shares task ownership between replicas, so task requests need no sticky routing. |
 | `upstream.command` / `url` | - | Default upstream for `wrap` / `serve` / `proxy-http`. |
 
 The full annotated example is in [`examples/sentinel.yaml`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/examples/sentinel.yaml), and
@@ -632,9 +636,11 @@ store and your code decides (see [Multi-tenant hosts](#multi-tenant-hosts)).
 table of the audit database (WAL mode). A restart loses nothing, any replica that shares
 the file can list and decide a request, and a waiting call notices the decision by
 polling the store with backoff. Decisions are atomic: of two concurrent approvals,
-exactly one wins and the other gets `409`. For Postgres or Redis, implement the
-five-method `ApprovalStore` protocol (`mcp_rbac_gateway.approvals`); a store may add a
-`wait_for_change` hook (`LISTEN/NOTIFY`, pub/sub) so waiters don't poll. Requests carry
+exactly one wins and the other gets `409`. For replicas on different hosts, use
+`hitl.store: redis` or `hitl.store: postgres` (see [Running several replicas](#running-several-replicas)).
+For anything else, implement the five-method `ApprovalStore` protocol
+(`mcp_rbac_gateway.approvals`); a store may add a `wait_for_change` hook so waiters don't
+poll. Requests carry
 `tenant_id`, `session_id` and `request_id`, so `GET /approvals` can be scoped per tenant
 (`require_scope=`) and an approval links to its audit rows.
 
@@ -703,8 +709,58 @@ created it.
   final state is, and its row is attributed to the original tool.
 - `tasks/update` `inputResponses` are redacted before they reach the server.
 
-The task map lives in memory. Behind several gateway replicas, route on `Mcp-Name` so that
-polls reach the replica that saw the task, or set `bind_to_agent: false`.
+By default the task map lives in memory. Behind several gateway replicas, set
+`tasks.store: redis` (see [Running several replicas](#running-several-replicas)), or route
+on `Mcp-Name` so that polls reach the replica that saw the task.
+
+### Running several replicas
+
+A stateless gateway scales by adding replicas behind a plain load balancer. Two pieces of
+state must then be shared: pending approvals and task ownership.
+
+```bash
+pip install "mcp-rbac-gateway[server,redis]"      # or [server,postgres] for approvals
+```
+
+```yaml
+hitl:
+  mode: api
+  store: redis                              # or: postgres
+  store_url: ${SENTINEL_REDIS_URL}          # postgresql://user:${PGPASSWORD}@db/sentinel
+tasks:
+  store: redis
+  store_url: ${SENTINEL_REDIS_URL}
+```
+
+| Store | Atomic decision | How a waiting call learns of it |
+| --- | --- | --- |
+| `RedisApprovalStore` | A Lua script: only a request still `pending` and unexpired is changed | Redis pub/sub on `{prefix}:approvals` |
+| `PostgresApprovalStore` | `UPDATE … WHERE id = %s AND status = 'pending' AND expires_at > now` | `pg_notify` in the same transaction, `LISTEN` on one connection per event loop |
+| `RedisTaskStore` | One key per task, with a Redis TTL | (no waiting) |
+
+- A decision made on any replica wakes the waiting call at once, not on the next poll. If
+  a message is lost, the waiter still re-reads the store at its poll interval.
+- The Postgres store creates its table (`mcp_rbac_gateway_approvals`) on first use. Pass
+  `create_schema=False` if your migrations own it.
+- Redis keys share the hash tag `{mcp-rbac-gateway}`, so they live in one slot on Redis
+  Cluster. Decided requests are kept for an hour after their deadline, then Redis drops
+  them.
+- The client libraries are imported only when such a store is created; the core install
+  doesn't need them.
+
+In code, pass the stores yourself:
+
+```python
+from mcp_rbac_gateway import (
+    ApprovalBroker, PostgresApprovalStore, RedisTaskStore, Sentinel,
+)
+
+sentinel = Sentinel(
+    config,
+    broker=ApprovalBroker(PostgresApprovalStore("postgresql://app@db/sentinel")),
+    task_store=RedisTaskStore("redis://cache:6379/0"),
+)
+```
 
 **Skills** ([`io.modelcontextprotocol/skills`](https://modelcontextprotocol.io/extensions/skills/overview)).
 `skills/list` is filtered per agent, like `tools/list`. `skills/get`, `resources/read` and

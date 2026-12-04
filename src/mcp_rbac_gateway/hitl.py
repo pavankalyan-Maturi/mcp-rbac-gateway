@@ -37,6 +37,8 @@ from .approvals import (
     ApprovalStatus,
     ApprovalStore,
     MemoryApprovalStore,
+    PostgresApprovalStore,
+    RedisApprovalStore,
     SqliteApprovalStore,
 )
 from .config import HitlConfig, WebhookConfig
@@ -220,7 +222,20 @@ class ApprovalBroker:
         change_hook = getattr(self.store, "wait_for_change", None)
         while True:
             future = self._waiters.get(request_id)
-            if future is not None:
+            if future is not None and change_hook is not None:
+                # Wake on a local decision or on a change published by another replica.
+                hook = asyncio.ensure_future(change_hook(request_id, interval))
+                try:
+                    await asyncio.wait(
+                        {hook, future}, timeout=interval, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    if not hook.done():
+                        hook.cancel()
+                        await asyncio.gather(hook, return_exceptions=True)
+                if future.done() and not future.cancelled():
+                    return future.result()
+            elif future is not None:
                 try:
                     return await asyncio.wait_for(asyncio.shield(future), interval)
                 except asyncio.TimeoutError:
@@ -447,9 +462,16 @@ def approver_from_config(config: HitlConfig, broker: ApprovalBroker | None = Non
 
 
 def store_from_config(config: HitlConfig, audit_path: str) -> ApprovalStore:
-    """``hitl.store``: ``memory`` (default) or ``sqlite`` (``store_path``, else the audit file)."""
+    """``hitl.store``: ``memory`` (default), ``sqlite`` (``store_path``, else the audit
+    file), ``redis`` or ``postgres`` (``store_url``)."""
     if config.store == "sqlite":
         return SqliteApprovalStore(config.store_path or audit_path)
+    if config.store == "redis":
+        assert config.store_url
+        return RedisApprovalStore(config.store_url)
+    if config.store == "postgres":
+        assert config.store_url
+        return PostgresApprovalStore(config.store_url)
     return MemoryApprovalStore()
 
 

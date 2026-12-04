@@ -9,6 +9,8 @@ from .approvals import (
     ApprovalStatus,
     ApprovalStore,
     MemoryApprovalStore,
+    PostgresApprovalStore,
+    RedisApprovalStore,
     SqliteApprovalStore,
 )
 from .audit import (
@@ -35,7 +37,7 @@ from .hitl import (
     create_approval_router,
 )
 from .limiter import CallLimiter, LimitHit
-from .mcp import RequestMeta, TaskRegistry
+from .mcp import MemoryTaskStore, RedisTaskStore, RequestMeta, TaskRegistry, TaskStore
 from .models import (
     AuditDecision,
     CallVerdict,
@@ -81,6 +83,7 @@ __all__ = [
     "ChainVerificationResult",
     "Finding",
     "MemoryApprovalStore",
+    "MemoryTaskStore",
     "DualHttpProxy",
     "HttpProxy",
     "InjectionClassifier",
@@ -88,7 +91,10 @@ __all__ = [
     "MessageInterceptor",
     "PolicyAction",
     "PolicyDecision",
+    "PostgresApprovalStore",
     "PolicyEngine",
+    "RedisApprovalStore",
+    "RedisTaskStore",
     "RequestMeta",
     "ResultCheck",
     "ScanResult",
@@ -99,6 +105,7 @@ __all__ = [
     "StatelessHttpProxy",
     "StdioProxy",
     "TaskRegistry",
+    "TaskStore",
     "ToolBlockedError",
     "ToolDenial",
     "WebhookApprover",
