@@ -408,6 +408,20 @@ signals together can cross the threshold, and one strong signal is enough. At or
 - `block` (the default) withholds the result and returns a tool error.
 - `warn` passes the result through and logs it.
 
+**Pluggable classifier for the gray zone.** `InjectionClassifier` is a runtime-checkable
+protocol with one method, `async def classify(self, text: str) -> float`. Pass any object
+that has it (or a plain async function) as `Sentinel(..., classifier=...)`. When the
+heuristic score lands in `[classifier_min_score, threshold)` (default `[0.30, 0.70)`), or
+always when `classifier_min_score` is `0.0`, `Scanner.escalate()` sends the redacted
+strings of the payload to it under `classifier_timeout_seconds`, and combines the two
+scores with `max` or `noisy_or` (`classifier_combine`). Scores outside the gray zone never
+call it, so clean traffic pays nothing. A raise, timeout or invalid score is recorded as a
+`classifier_error` finding and, with `classifier_on_error: block` (the default), the score
+becomes 1.0: the gateway fails closed. `check_result_async()` awaits the classifier (the
+proxy and `Sentinel.call` use it); `check_result()` is the blocking form, through
+`run_sync`. `check_call()` escalates arguments only when `scan_inputs_for_injection` is on
+and the call passed policy.
+
 Invisible zero-width and tag characters are stripped from results (`strip_invisible`).
 Scanning arguments for injection is opt-in (`scan_inputs_for_injection`), because
 legitimate inputs such as "summarize this email" often quote attacker text.
@@ -697,6 +711,7 @@ drive the apps in process through `httpx.ASGITransport`.
 | --- | --- | --- |
 | **Config validation** | `test_config.py` (9) | Unknown keys, bad regexes, inheritance cycles and unknown parents are rejected. `${VAR}` expansion and string shorthands work. An empty config is valid and safe. |
 | **RBAC policy edge cases** | `test_policy.py` (14), `test_policy_helpers.py` (6), `test_methods_policy.py` (7) | Default deny, deny beats allow, deny wins along the inheritance chain, unknown agents fall back to `default_agent`, argument regexes (`fullmatch` vs `search`), every constraint kind, non-string arguments matched as JSON, inherited constraints, tool filtering, method and skill globs, `visible_tools`, `needs_approval` returning `None` for calls that would be blocked, and the `check-policy` output. |
+| **Pluggable injection classifier** | `test_classifier.py` (28) | Clean text and heuristic blocks never call the classifier, `classifier_min_score: 0.0` always does, gray-zone escalation blocks when the combined score reaches the threshold, `max` vs `noisy_or`, the classifier only sees redacted text, raise / timeout / NaN / out-of-range / non-numeric all fail closed, `classifier_on_error: warn`, escalation in `check_call`, and the audited `blocked_injection` row. |
 | **Prompt injection and PII redaction** | `test_scanner.py` (30), `test_denials.py` (6) | Each built-in secret detector, PII detection with Luhn-checked cards, custom patterns, nested payloads and sensitive keys, idempotent redaction, injection detection, no false positives on plain text, that excerpts never contain the secret, invisible-character stripping, and that `ToolDenial.to_text()` never contains the injected payload. |
 | **Core gateway and `@guard`** | `test_gateway.py` (20), `test_sync_api.py` (6), `test_context.py` (7) | Allow, policy block, approval and human denial flows. Guarded async and sync functions (including inside a running loop and via `to_thread`), that the function receives redacted arguments, error recording, concurrency, and that request context lands on every row kind without leaking between tasks. |
 | **Async HITL approvals** | `test_hitl.py` (12), `test_durable_approvals.py` (14) | Approval reasons from every source, CLI and webhook approvers, timeout fails closed, first-writer-wins under concurrency, approval from a second `Sentinel` sharing the SQLite file, restart while pending, double approve gives `409`, timeout recorded as `approval_timeout`, and the `wait=False` → `resume_call` round trip for approve and deny. |
