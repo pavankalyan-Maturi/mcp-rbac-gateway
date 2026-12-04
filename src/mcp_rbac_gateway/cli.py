@@ -345,6 +345,7 @@ _DECISION_STYLE = {
     AuditDecision.APPROVAL_TIMEOUT.value: "yellow",
     AuditDecision.ERROR.value: "bright_red",
     AuditDecision.PENDING_APPROVAL.value: "blue",
+    AuditDecision.SHADOW_BLOCKED.value: "bold yellow",
     AuditDecision.BLOCKED_RATE_LIMIT.value: "yellow",
     AuditDecision.BLOCKED_LOOP.value: "bright_magenta",
 }
@@ -457,7 +458,48 @@ def render_report(log: AuditLog, *, since: float | None, agent: str | None, limi
             Text(e.reason[:160]),
         )
 
-    return Group(overview, decisions, agents, tools, recent)
+    parts: list[Any] = [overview]
+    shadow = _shadow_panel(summary, limit)
+    if shadow is not None:
+        parts.append(shadow)
+    parts += [decisions, agents, tools, recent]
+    return Group(*parts)
+
+
+def _shadow_panel(summary: AuditSummary, limit: int) -> Panel | None:
+    """Would-be blocks from ``enforcement_mode: shadow``, kept apart from real blocks."""
+    if not summary.shadow_blocked:
+        return None
+    table = Table(box=box.SIMPLE, expand=True)
+    for col, justify in (
+        ("count", "right"),
+        ("agent", "left"),
+        ("tool", "left"),
+        ("would be", "left"),
+        ("reason (rule)", "left"),
+    ):
+        table.add_column(col, justify=justify, overflow="fold")  # type: ignore[arg-type]
+    for row in summary.shadow[:limit]:
+        table.add_row(
+            f"{row.count:,}",
+            Text(row.agent_id),
+            Text(row.tool),
+            Text(row.would_be or "-", style=_DECISION_STYLE.get(row.would_be, "white")),
+            Text(row.reason[:200]),
+        )
+    more = len(summary.shadow) - limit
+    if more > 0:
+        table.caption = f"+{more} more groups"
+    note = Text(
+        f"{summary.shadow_blocked:,} call(s) would have been blocked in enforce mode but ran, "
+        "because enforcement_mode is shadow. They are not counted as blocked above.",
+        style="yellow",
+    )
+    return Panel(
+        Group(note, table),
+        title="[bold yellow]⚠ Shadow mode: would-be blocks[/]",
+        border_style="yellow",
+    )
 
 
 @app.command()
@@ -622,7 +664,8 @@ def validate(config: ConfigOpt = Path("sentinel.yaml")) -> None:
         )
     out.print(table)
     out.print(
-        f"default_action=[bold]{cfg.default_action}[/]  hitl=[bold]{cfg.hitl.mode}[/]"
+        f"default_action=[bold]{cfg.default_action}[/]  "
+        f"enforcement_mode=[bold]{cfg.enforcement_mode}[/]  hitl=[bold]{cfg.hitl.mode}[/]"
         f"{'' if cfg.hitl.enabled else ' (disabled)'}  "
         f"injection=[bold]{cfg.scanner.prompt_injection.action}[/]@"
         f"{cfg.scanner.prompt_injection.threshold}  audit=[bold]{cfg.audit.path}[/]"
@@ -678,7 +721,9 @@ def check_policy(
         ]
         for tool in tools or []:
             decision = engine.evaluate(name, tool, {})
-            if not decision.allowed:
+            if not decision.allowed and engine.enforcement_mode(name) == "shadow":
+                row.append("[yellow]deny (shadow)[/]")
+            elif not decision.allowed:
                 row.append(marks["deny"])
             elif gate.approval_reason(tool, {}, decision):
                 row.append(marks["approval"])
@@ -688,7 +733,9 @@ def check_policy(
     out.print(table)
     out.print(
         f"default_action=[bold]{cfg.default_action}[/] (tools no rule matches)  "
-        "deny wins over allow along the inheritance chain"
+        "deny wins over allow along the inheritance chain  "
+        f"enforcement_mode=[bold]{cfg.enforcement_mode}[/] (shadow: denials are logged, "
+        "not enforced)"
     )
 
 
@@ -795,6 +842,8 @@ scanner:
 hitl:
   mode: cli                          # cli | webhook | auto_approve | auto_deny
   timeout_seconds: 120
+  # store: postgres                 # memory | sqlite | redis | postgres (shared by replicas)
+  # store_url: ${SENTINEL_DATABASE_URL}
   tools: ["shell_exec"]
   rules:
     - tool: run_sql
@@ -810,6 +859,8 @@ audit:
 
 tasks:
   bind_to_agent: true                # only the creating agent may poll/cancel a task
+  # store: redis                    # share task ownership across replicas ([redis] extra)
+  # store_url: ${SENTINEL_REDIS_URL}
 
 upstream:
   command: ["python", "-m", "my_mcp_server"]

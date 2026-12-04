@@ -549,8 +549,10 @@ What shadow mode lets through:
   and `skills` rules;
 - prompt-injection blocks, in arguments (`scan_inputs_for_injection`) and in tool output
   (the output reaches the agent, still redacted);
-- any other automatic block, such as rate limits, because shadow mode applies to every
-  automatic block rather than a fixed list.
+- rate limits (`blocked_rate_limit`) and runaway-loop blocks (`blocked_loop`), see
+  [Rate limits and loop detection](#rate-limits-and-loop-detection);
+- any automatic block added later, because shadow mode applies to every automatic block
+  rather than a fixed list.
 
 What it does not change:
 

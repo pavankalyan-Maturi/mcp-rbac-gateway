@@ -158,17 +158,19 @@ class MessageInterceptor:
             if path is not None:
                 return await self._on_skill_read(msg, method, path, meta)
 
-        decision = self.sentinel.policy.evaluate_method(self.agent, method)
-        if not decision.allowed:
-            verdict = CallVerdict(
-                agent_id=self.agent,
-                tool=method,
-                method=method,
-                decision=AuditDecision.BLOCKED_POLICY,
-                reason=f"{decision.reason} ({decision.rule})",
-                arguments={},
-            )
+        verdict = self.sentinel.check_method(self.agent, method, method)
+        if not verdict.allowed:
             return await self._refuse(msg, verdict, meta, time.perf_counter())
+        if verdict.shadow_decision is not None:
+            # Forwarded methods are not audited; the would-be block is.
+            await self._record(
+                verdict,
+                time.perf_counter(),
+                msg["id"],
+                meta,
+                decision=AuditDecision.SHADOW_BLOCKED,
+                reason=verdict.shadow_reason,
+            )
         key = _key(msg["id"])
         if method == "tools/list":
             self._lists.add(key)
@@ -346,7 +348,7 @@ class MessageInterceptor:
 
     async def _filter_task(self, task: JSON) -> tuple[JSON, ResultCheck]:
         """Redact and injection-check a Task object (``tasks/get`` result or notification)."""
-        check = await self.sentinel.check_result_async(task)
+        check = await self.sentinel.check_result_async(task, agent_id=self.agent)
         payload = check.payload if isinstance(check.payload, dict) else task
         if check.blocked:
             text = f"{BLOCK_PREFIX} Task output withheld: {check.reason}"
@@ -383,7 +385,7 @@ class MessageInterceptor:
             if isinstance(nested.get("taskId"), str):
                 assert self.tasks is not None
                 self.tasks.add(nested["taskId"], verdict.agent_id, verdict.tool, nested.get("ttl"))
-        check = await self.sentinel.check_result_async(result)
+        check = await self.sentinel.check_result_async(result, agent_id=verdict.agent_id)
         if check.blocked:
             await self._record(
                 verdict,
@@ -464,7 +466,12 @@ class MessageInterceptor:
                 reason=check.reason,
                 result_check=check,
             )
-        elif status in _TERMINAL_TASK_STATES or check.findings:
+        elif (
+            status in _TERMINAL_TASK_STATES
+            or check.findings
+            or verdict.shadow_decision is not None
+            or check.shadow_reason is not None
+        ):
             # Polls of a running task are not audited one by one; the final
             # state (and anything the scanner changed) is.
             inner = payload.get("result")
@@ -487,7 +494,7 @@ class MessageInterceptor:
         verdict = pending.verdict
         if "error" in msg:
             return msg
-        check = await self.sentinel.check_result_async(msg.get("result"))
+        check = await self.sentinel.check_result_async(msg.get("result"), agent_id=verdict.agent_id)
         if check.blocked:
             await self._record(
                 verdict,

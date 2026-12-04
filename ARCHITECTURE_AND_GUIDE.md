@@ -108,7 +108,7 @@ and human approval for anything destructive. Section 5 covers the limits.
 
 ### The source tree
 
-All code is in `src/mcp_rbac_gateway/` (16 modules, `mypy --strict` clean):
+All code is in `src/mcp_rbac_gateway/` (16 modules, about 8,700 lines, `mypy --strict` clean):
 
 | Module | Role |
 | --- | --- |
@@ -786,8 +786,7 @@ it built from its config, and leaves stores passed in by the caller to the calle
 
 ## 3. Real-world applications and use cases
 
-Sections 3.1 to 3.5 were run against 0.3.0, and 3.6 to 3.9 against the 0.4.0 code of each
-feature. The outputs shown are the real outputs.
+Sections 3.1 to 3.5 were run against 0.3.0, and 3.6 to 3.9 against 0.4.0. The outputs shown are the real outputs.
 
 ### 3.1 Role isolation in a multi-agent LangGraph system
 
@@ -1006,7 +1005,7 @@ After three calls (one of them denied), the chain verifies. Then someone with ac
 the file rewrites the denial as an allowed call:
 
 ```python
-gateway.audit.verify_chain()                 # ok=True, verified_rows=3, head_hash='hmac-sha256:c229f9d0848f…'
+gateway.audit.verify_chain()                 # ok=True, verified_rows=3, head_hash='hmac-sha256:…' (varies with timestamps)
 # sqlite3 /data/audit.db "UPDATE events SET decision='allowed' WHERE id=2"
 ```
 
@@ -1049,18 +1048,22 @@ interval set to 30 s to rule polling out, its call returned as soon as B decided
 
 ### The numbers
 
-These were measured on the `main` branch at 0.3.0 with Python 3.13:
+These were measured on the `main` branch at 0.4.0 (all five feature PRs merged) with
+Python 3.13:
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Tests | `pytest -v` | **228 passed**, 0 failed, 0 skipped, about 25 s |
+| Tests | `pytest -v` | **385 passed**, 0 failed, 26 skipped, about 31 s |
 | Lint and format | `ruff check src tests examples benchmarks` and `ruff format --check` | clean |
-| Types | `mypy src` with `strict = true` | no issues in 15 source files |
-| CI | GitHub Actions | the same suite on Python 3.10, 3.11, 3.12 and 3.13 |
+| Types | `mypy src` with `strict = true` | no issues in 16 source files |
+| CI | GitHub Actions | the same suite on Python 3.10, 3.11, 3.12 and 3.13, plus a job that runs the store tests against Redis 7 and Postgres 16 |
 
 The tests need no network. The integration tests start real `mcp-rbac-gateway wrap`
 subprocesses and real uvicorn servers in front of mock MCP servers (`tests/mock_*.py`), or
-drive the apps in process through `httpx.ASGITransport`.
+drive the apps in process through `httpx.ASGITransport`. The 26 skipped tests are the
+Redis and Postgres store tests repeated against real servers. They run when
+`MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` are set, as in
+CI.
 
 ### What each group proves
 
@@ -1072,13 +1075,13 @@ drive the apps in process through `httpx.ASGITransport`.
 | **Prompt injection and PII redaction** | `test_scanner.py` (30), `test_denials.py` (6) | Each built-in secret detector, PII detection with Luhn-checked cards, custom patterns, nested payloads and sensitive keys, idempotent redaction, injection detection, no false positives on plain text, that excerpts never contain the secret, invisible-character stripping, and that `ToolDenial.to_text()` never contains the injected payload. |
 | **Core gateway and `@guard`** | `test_gateway.py` (20), `test_sync_api.py` (6), `test_context.py` (7) | Allow, policy block, approval and human denial flows. Guarded async and sync functions (including inside a running loop and via `to_thread`), that the function receives redacted arguments, error recording, concurrency, and that request context lands on every row kind without leaking between tasks. |
 | **Rate limits and loop detection** | `test_limits.py` (48) | Rate-limit parsing and strict config validation, limit keys lifted out of `arguments`, resolution through globs and inheritance, sliding-window resets and retry-after, refused calls costing nothing, separate counts per tool, session, agent and tenant, loop tripping at exactly N and resetting on a different call, canonical argument order, LRU bound and reset, `ToolDenial` hints, audit rows and summaries, the proxy using its session id, and exact admission counts under 50 concurrent coroutines and 16 threads. |
-| **Shadow mode** | `test_shadow_mode.py` (20) | `enforce` is the default and invalid modes are rejected, per-agent overrides follow `inherits`, policy, argument and input- and output-injection blocks run and are audited with the exact rule, `check_result` needs `agent_id` to shadow, errors still write the shadow row, the sync API, approvals still required, `wait=False` writes the shadow row once, nothing hidden from `tools/list` or methods, other agents stay enforced, shadow rows kept out of block metrics, the report panel, and shadow mode through a real stdio proxy. |
+| **Shadow mode** | `test_shadow_mode.py` (24) | `enforce` is the default and invalid modes are rejected, per-agent overrides follow `inherits`, policy, argument and input- and output-injection blocks run and are audited with the exact rule, `check_result` needs `agent_id` to shadow, errors still write the shadow row, the sync API, approvals still required, `wait=False` writes the shadow row once, nothing hidden from `tools/list` or methods, other agents stay enforced, shadow rows kept out of block metrics, the report panel, and shadow mode through a real stdio proxy. |
 | **Async HITL approvals** | `test_hitl.py` (12), `test_durable_approvals.py` (14) | Approval reasons from every source, CLI and webhook approvers, timeout fails closed, first-writer-wins under concurrency, approval from a second `Sentinel` sharing the SQLite file, restart while pending, double approve gives `409`, timeout recorded as `approval_timeout`, and the `wait=False` → `resume_call` round trip for approve and deny. |
 | **Audit trail and APIs** | `test_audit.py` (4), `test_audit_api.py` (10), `test_batched_audit.py` (5), `test_audit_chain.py` (23) | Recording, truncation, summary, concurrent WAL reads, filters by tenant, session and request, keyset pagination that stays stable during writes, a forced tenant scope that ignores a conflicting parameter, host auth on both routers, migration of 0.2.0 and 0.3.0 databases, refusal of a newer schema, that the batched writer flushes on read and close and never drops rows, and that the hash chain stays one chain across writers, threads and processes, catches each edited column and each deleted row at the exact id, rejects the wrong or missing HMAC key, and `verify-audit` exit codes. |
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |
 | **HTTP and stateless proxy integration** | `test_http_proxy.py` (10), `test_stateless_http.py` (25), `test_proxy_hooks.py` (7) | JSON and SSE modes, legacy SSE, batches, token auth, every routing-header check (missing, mismatched, base64, a smuggled tool name), `_meta` audited, task binding and poisoned task results, skill filtering and scanning, `Mcp-Param-*` headers following redaction, context and agent resolvers, fail-closed approval mounting, and dual-era dispatch. |
 | **CLI and examples** | `test_cli.py` (12), `test_examples.py` (5), `test_naming.py` (2) | `validate`, `check`, `report` (table and JSON), `init`, the LangGraph, FastAPI and multi-tenant examples end to end, and that no `mcp_sentinel` module ships. |
-| **Distributed stores** | `test_distributed_stores.py` | Redis and Postgres approval stores (on `fakeredis`, which runs the real Lua scripts, and on a SQLite-backed psycopg pool fake): first-writer-wins `resolve()` from 8 racing threads on 4 replicas, expiry, `wait_for_change` waking on another replica's decision and only for the matching id, a broker woken with a 30 s poll interval, both for a registered request and for one submitted by a waiting call, NOTIFY sent only by the winner and only on commit, and task ownership across two replicas sharing a `RedisTaskStore` for `tasks/get`, `update` and `cancel`. Set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` to run the same tests against real servers. |
+| **Distributed stores** | `test_distributed_stores.py` (60, of which 26 need real servers) | Redis and Postgres approval stores (on `fakeredis`, which runs the real Lua scripts, and on a SQLite-backed psycopg pool fake): first-writer-wins `resolve()` from 8 racing threads on 4 replicas, expiry, `wait_for_change` waking on another replica's decision and only for the matching id, a broker woken with a 30 s poll interval, both for a registered request and for one submitted by a waiting call, NOTIFY sent only by the winner and only on commit, and task ownership across two replicas sharing a `RedisTaskStore` for `tasks/get`, `update` and `cancel`. Set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` to run the same tests against real servers. |
 | **Static typing** | `mypy src` (strict) | No implicit `Any`, every function typed, overloads for `on_block` return types. Not part of the pytest count. |
 
 ---

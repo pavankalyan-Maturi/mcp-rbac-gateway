@@ -2,6 +2,25 @@
 
 ## 0.4.0 - unreleased
 
+### Policy shadow mode
+
+- New `enforcement_mode: enforce | shadow` (default `enforce`) at the top level of
+  `sentinel.yaml`, overridable per agent with `agents.<name>.enforcement_mode`.
+- In shadow mode a call that would be blocked by policy (tools, arguments, methods,
+  skills), by the prompt-injection scanner (input or output), by a rate limit
+  (`blocked_rate_limit`), by loop detection (`blocked_loop`) or by any other automatic
+  block runs anyway. The audit trail gets a `shadow_blocked` row with the exact denial
+  reason and matched rule (`labels.shadow_decision` names the would-be decision), next to
+  the call's own row. Approval rules still apply and human decisions are never shadowed.
+- `CallVerdict.shadow_decision` / `shadow_reason` and `ResultCheck.shadow_reason`;
+  `check_result()` takes `agent_id=` (needed for output shadowing).
+- New `AuditDecision.SHADOW_BLOCKED` (not an `is_block` decision) and
+  `AuditDecision.is_shadowable`.
+- `AuditSummary.shadow_blocked` and `AuditSummary.shadow`; `mcp-rbac-gateway report`
+  shows a yellow shadow-mode panel and keeps these rows out of call and block counts.
+  `check-policy` marks shadow denials as `deny (shadow)`.
+- No audit schema change: the would-be decision is stored in `labels`.
+
 ### Per-agent rate limiting and runaway-loop detection
 
 - New optional `rate_limit` (`"20/minute"`, `"100/hour"`, `"5/10s"`) and
@@ -35,6 +54,24 @@
   as a `classifier_error` finding.
 - New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
   `run_sync`; the proxies and `Sentinel.call` use the async form.
+
+### Distributed stores (`[redis]` and `[postgres]` extras)
+
+- New extras: `redis = ["redis>=5.0"]` and `postgres = ["psycopg[binary,pool]>=3.1"]`.
+  Core dependencies are unchanged, and the client libraries are imported only when a
+  store that needs them is created.
+- `RedisApprovalStore`: first-writer-wins `resolve()` and `expire()` as Lua scripts;
+  `wait_for_change()` wakes on Redis pub/sub.
+- `PostgresApprovalStore`: `resolve()` is `UPDATE ... WHERE status = 'pending'`;
+  `pg_notify` in the same transaction, and `wait_for_change()` listens with
+  `LISTEN/NOTIFY`.
+- `hitl.store: redis | postgres` with `hitl.store_url`.
+- `TaskRegistry` keeps its records in a new `TaskStore` protocol: `MemoryTaskStore` (the
+  default, the 0.3 behaviour) or `RedisTaskStore`. With `tasks.store: redis`,
+  `tasks/get|update|cancel` ownership works across load-balanced replicas without sticky
+  routing.
+- `Sentinel(task_store=...)`, and `Sentinel.close()` now also closes the approval and task
+  stores it built from its config.
 
 ### Tamper-evident audit hash chain
 

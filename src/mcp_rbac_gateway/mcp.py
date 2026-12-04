@@ -16,27 +16,35 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sized
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from .config import TasksConfig
 
 __all__ = [
     "HEADER_MISMATCH",
     "LATEST_PROTOCOL_VERSION",
+    "MemoryTaskStore",
     "NAME_SOURCES",
     "SUPPORTED_STATELESS_VERSIONS",
     "UNSUPPORTED_PROTOCOL_VERSION",
+    "RedisTaskStore",
     "RequestMeta",
     "TaskRecord",
     "TaskRegistry",
+    "TaskStore",
     "decode_header_value",
     "encode_header_value",
     "expected_name",
     "param_header_map",
     "skill_path",
+    "task_store_from_config",
 ]
 
 LATEST_PROTOCOL_VERSION = "2026-07-28"
@@ -227,33 +235,37 @@ class TaskRecord:
     expires: float | None = None
 
 
-class TaskRegistry:
-    """Remembers which agent created which task through this gateway.
+@runtime_checkable
+class TaskStore(Protocol):
+    """Where the gateway remembers task ownership.
 
-    ``tasks/get``, ``tasks/update`` and ``tasks/cancel`` carry only a
-    ``taskId``, no tool name. The registry lets the gateway (a) attribute
-    task results to the original tool in the audit trail and (b) refuse task
-    requests from an agent other than the one whose ``tools/call`` created it.
-
-    It is in-memory and per process. Behind several gateway replicas, either
-    route by ``Mcp-Name`` so each task reaches the replica that created it, or
-    set ``tasks.bind_to_agent: false``.
+    One store shared by every gateway replica (:class:`RedisTaskStore`) lets
+    ``tasks/get``, ``tasks/update`` and ``tasks/cancel`` land on any replica,
+    with no sticky routing. Methods are synchronous and should be quick: the
+    proxy calls them on its event loop.
     """
 
-    def __init__(self, default_ttl: float = 3600.0) -> None:
-        self.default_ttl = default_ttl
+    def put(self, record: TaskRecord) -> None:
+        """Remember a task until ``record.expires`` (replacing any record with its id)."""
+
+    def get(self, task_id: str) -> TaskRecord | None:
+        """The task's record, or None if unknown or expired."""
+
+    def delete(self, task_id: str) -> None:
+        """Forget a task."""
+
+
+class MemoryTaskStore:
+    """Task records in a dict: per process (the default, and the 0.3 behaviour)."""
+
+    def __init__(self) -> None:
         self._tasks: dict[str, TaskRecord] = {}
         self._lock = threading.Lock()
 
-    def add(self, task_id: str, agent_id: str, tool: str, ttl_ms: Any = None) -> TaskRecord:
-        ttl = self.default_ttl
-        if isinstance(ttl_ms, (int, float)) and ttl_ms > 0:
-            ttl = max(ttl, ttl_ms / 1000 * 2)  # outlive the server's own TTL a little
-        record = TaskRecord(task_id, agent_id, tool, expires=time.time() + ttl)
+    def put(self, record: TaskRecord) -> None:
         with self._lock:
             self._prune()
-            self._tasks[task_id] = record
-        return record
+            self._tasks[record.task_id] = record
 
     def get(self, task_id: str) -> TaskRecord | None:
         with self._lock:
@@ -263,7 +275,7 @@ class TaskRegistry:
                 return None
             return record
 
-    def discard(self, task_id: str) -> None:
+    def delete(self, task_id: str) -> None:
         with self._lock:
             self._tasks.pop(task_id, None)
 
@@ -274,3 +286,130 @@ class TaskRegistry:
         now = time.time()
         for key in [k for k, r in self._tasks.items() if r.expires and r.expires < now]:
             del self._tasks[key]
+
+
+class RedisTaskStore:
+    """Task records in Redis, shared by every gateway replica.
+
+    Each task is one JSON string key with a Redis TTL, so nothing needs
+    pruning. Requires the ``redis`` extra (``pip install
+    "mcp-rbac-gateway[redis]"``).
+
+    >>> store = RedisTaskStore("redis://localhost:6379/0")        # doctest: +SKIP
+    """
+
+    def __init__(
+        self,
+        url: str | None = None,
+        *,
+        client: Any = None,
+        prefix: str = "mcp-rbac-gateway",
+    ) -> None:
+        if client is None:
+            if url is None:
+                raise ValueError("RedisTaskStore needs a url or a client")
+            client = _redis_from_url(url)
+        self.client = client
+        self.prefix = prefix
+
+    def _key(self, task_id: str) -> str:
+        return f"{self.prefix}:task:{task_id}"
+
+    def put(self, record: TaskRecord) -> None:
+        data = json.dumps(
+            {
+                "task_id": record.task_id,
+                "agent_id": record.agent_id,
+                "tool": record.tool,
+                "created": record.created,
+                "expires": record.expires,
+            }
+        )
+        if record.expires is None:
+            self.client.set(self._key(record.task_id), data)
+        else:
+            ttl_ms = max(1, int((record.expires - time.time()) * 1000))
+            self.client.set(self._key(record.task_id), data, px=ttl_ms)
+
+    def get(self, task_id: str) -> TaskRecord | None:
+        raw = self.client.get(self._key(task_id))
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        record = TaskRecord(
+            task_id=data["task_id"],
+            agent_id=data["agent_id"],
+            tool=data["tool"],
+            created=data["created"],
+            expires=data.get("expires"),
+        )
+        if record.expires is not None and record.expires < time.time():
+            return None
+        return record
+
+    def delete(self, task_id: str) -> None:
+        self.client.delete(self._key(task_id))
+
+    def close(self) -> None:
+        self.client.close()
+
+
+def task_store_from_config(config: TasksConfig) -> TaskStore:
+    """``tasks.store``: ``memory`` (default) or ``redis`` (``store_url``)."""
+    if config.store == "redis":
+        assert config.store_url
+        return RedisTaskStore(config.store_url)
+    return MemoryTaskStore()
+
+
+def _redis_from_url(url: str) -> Any:
+    try:
+        import redis
+    except ImportError as exc:  # pragma: no cover - depends on the environment
+        raise ImportError(
+            'The Redis stores need the redis extra: pip install "mcp-rbac-gateway[redis]"'
+        ) from exc
+    return redis.Redis.from_url(url)
+
+
+class TaskRegistry:
+    """Remembers which agent created which task through this gateway.
+
+    ``tasks/get``, ``tasks/update`` and ``tasks/cancel`` carry only a
+    ``taskId``, no tool name. The registry lets the gateway (a) attribute
+    task results to the original tool in the audit trail and (b) refuse task
+    requests from an agent other than the one whose ``tools/call`` created it.
+
+    Records live in a :class:`TaskStore`. The default :class:`MemoryTaskStore`
+    is per process: behind several replicas, either route by ``Mcp-Name`` so
+    each task reaches the replica that created it, or give every replica the
+    same :class:`RedisTaskStore` (``tasks.store: redis``).
+    """
+
+    def __init__(self, default_ttl: float = 3600.0, store: TaskStore | None = None) -> None:
+        self.default_ttl = default_ttl
+        self.store: TaskStore = store if store is not None else MemoryTaskStore()
+
+    def add(self, task_id: str, agent_id: str, tool: str, ttl_ms: Any = None) -> TaskRecord:
+        ttl = self.default_ttl
+        if isinstance(ttl_ms, (int, float)) and ttl_ms > 0:
+            ttl = max(ttl, ttl_ms / 1000 * 2)  # outlive the server's own TTL a little
+        record = TaskRecord(task_id, agent_id, tool, expires=time.time() + ttl)
+        self.store.put(record)
+        return record
+
+    def get(self, task_id: str) -> TaskRecord | None:
+        return self.store.get(task_id)
+
+    def discard(self, task_id: str) -> None:
+        self.store.delete(task_id)
+
+    def __len__(self) -> int:
+        if isinstance(self.store, Sized):
+            return len(self.store)
+        raise TypeError(f"{type(self.store).__name__} does not report its size")
+
+    def close(self) -> None:
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            close()
