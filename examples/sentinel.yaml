@@ -2,6 +2,7 @@
 version: 1
 default_agent: guest
 default_action: deny
+enforcement_mode: enforce    # shadow: log would-be blocks as shadow_blocked, let calls run
 
 agents:
   guest:

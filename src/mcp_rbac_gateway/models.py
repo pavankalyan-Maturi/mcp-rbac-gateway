@@ -37,12 +37,28 @@ class AuditDecision(str, Enum):
     PENDING_APPROVAL = "pending_approval"
     """Approval was requested. Audit rows with this decision record the request;
     a verdict with it comes from ``check_call(..., wait=False)``."""
+    SHADOW_BLOCKED = "shadow_blocked"
+    """``enforcement_mode: shadow``: the call *would* have been blocked (policy,
+    injection, rate limit ...) but was let through. The row keeps the exact
+    denial reason; the call's own outcome is a separate row. Not a block."""
 
     @property
     def is_block(self) -> bool:
         return self in {
             AuditDecision.BLOCKED_POLICY,
             AuditDecision.BLOCKED_INJECTION,
+            AuditDecision.DENIED_BY_HUMAN,
+            AuditDecision.APPROVAL_TIMEOUT,
+        }
+
+    @property
+    def is_shadowable(self) -> bool:
+        """A block that ``enforcement_mode: shadow`` turns into a logged pass.
+
+        Every automatic block counts, including ones added later; a human
+        decision (``denied_by_human``, ``approval_timeout``) never does.
+        """
+        return self.is_block and self not in {
             AuditDecision.DENIED_BY_HUMAN,
             AuditDecision.APPROVAL_TIMEOUT,
         }
@@ -95,6 +111,13 @@ class CallVerdict(BaseModel):
     approver: str | None = None
     approval_id: str | None = Field(
         default=None, description="Id of the approval request, when one was made."
+    )
+    shadow_decision: AuditDecision | None = Field(
+        default=None,
+        description="Shadow mode only: the block this call would have got in enforce mode.",
+    )
+    shadow_reason: str | None = Field(
+        default=None, description="Shadow mode only: the exact reason of that block."
     )
 
     @property

@@ -37,7 +37,7 @@ from .hitl import (
 )
 from .mcp import RequestMeta, TaskRegistry, param_header_map
 from .models import AuditDecision, CallVerdict, Finding, PolicyAction, ScanResult, ToolDenial
-from .policy import PolicyEngine
+from .policy import PolicyEngine, match_any
 from .scanner import Scanner
 from .sync import run_sync
 
@@ -105,6 +105,10 @@ class ResultCheck(BaseModel):
     injection_score: float = 0.0
     blocked: bool = False
     reason: str | None = None
+    shadow_reason: str | None = Field(
+        default=None,
+        description="Shadow mode: why the output would have been withheld in enforce mode.",
+    )
 
 
 class Sentinel:
@@ -186,10 +190,12 @@ class Sentinel:
         are visible.
         """
         agent = self.agent_or_default(agent_id)
+        # Shadow mode hides nothing: hiding a tool would change what the agent does.
+        shadow = self.policy.enforcement_mode(agent) == "shadow"
         out: list[Any] = []
         for tool in tools:
             name = tool if isinstance(tool, str) else str(tool.get("name", ""))
-            if self.policy.is_tool_visible(agent, name):
+            if shadow or self.policy.is_tool_visible(agent, name):
                 out.append(tool)
         return out
 
@@ -205,6 +211,14 @@ class Sentinel:
         agent = self.agent_or_default(agent_id)
         raw_args = dict(arguments or {})
         decision = self.policy.evaluate(agent, tool, raw_args)
+        if self.policy.enforcement_mode(agent) == "shadow":
+            # Nothing is blocked in shadow mode, so only approval rules matter.
+            if match_any(tool, self.policy.effective_policy(agent).require_approval):
+                return f"tool '{tool}' requires human approval for agent '{agent}'"
+            allowed = decision if decision.action is not PolicyAction.DENY else None
+            return self.gate.approval_reason(
+                tool, raw_args, allowed, self.tool_annotations.get(tool)
+            )
         if decision.action is PolicyAction.DENY:
             return None
         inj = self.config.scanner.prompt_injection
@@ -244,8 +258,74 @@ class Sentinel:
           once with decision ``pending_approval`` and ``approval_id`` set. Pause
           your own way (LangGraph ``interrupt``, a Temporal signal ...) and
           finish with :meth:`resume_call`.
+
+        With ``enforcement_mode: shadow`` (top level or per agent) a call that
+        would be blocked automatically is allowed instead: the verdict is
+        ``allowed`` (or the approval outcome) with ``shadow_decision`` and
+        ``shadow_reason`` set, and :meth:`record` writes a ``shadow_blocked``
+        row with that exact reason next to the call's own row. Approval rules
+        still apply in shadow mode, and a human's decision is never shadowed.
         """
         agent = self.agent_or_default(agent_id)
+        ctx = context or current_call_context() or CallContext()
+        verdict = await self._check_call(agent, tool, arguments, ctx, wait)
+        if not self._shadowed(verdict):
+            return verdict
+        return await self._shadow_call(verdict, arguments, ctx, wait)
+
+    def _shadowed(self, verdict: CallVerdict) -> bool:
+        """True when ``verdict`` is an automatic block and its agent runs in shadow mode."""
+        return (
+            verdict.decision.is_shadowable
+            and self.policy.enforcement_mode(verdict.agent_id) == "shadow"
+        )
+
+    async def _shadow_call(
+        self,
+        blocked: CallVerdict,
+        arguments: Mapping[str, Any] | None,
+        ctx: CallContext,
+        wait: bool,
+    ) -> CallVerdict:
+        """Let a call that would be blocked go on, keeping the block for the audit trail."""
+        agent, tool = blocked.agent_id, blocked.tool
+        logger.warning(
+            "shadow mode: would block %s for %s (%s): %s",
+            tool,
+            agent,
+            blocked.decision.value,
+            blocked.reason,
+        )
+        shadow = {"shadow_decision": blocked.decision, "shadow_reason": blocked.reason}
+        raw_args = dict(arguments or {})
+        # Shadow mode never skips a human: approval rules apply as in enforce mode.
+        # A denied call stops before require_approval is evaluated, so check it here.
+        approval_glob = match_any(tool, self.policy.effective_policy(agent).require_approval)
+        reason = (
+            f"tool '{tool}' requires human approval for agent '{agent}'"
+            if approval_glob
+            else self.gate.approval_reason(tool, raw_args, None, self.tool_annotations.get(tool))
+        )
+        if reason is not None:
+            return await self._request_approval(
+                agent, tool, blocked.arguments, blocked.findings, reason, ctx, wait, shadow
+            )
+        return blocked.model_copy(
+            update={
+                "decision": AuditDecision.ALLOWED,
+                "reason": f"allowed in shadow mode (would be {blocked.decision.value})",
+                **shadow,
+            }
+        )
+
+    async def _check_call(
+        self,
+        agent: str,
+        tool: str,
+        arguments: Mapping[str, Any] | None,
+        ctx: CallContext,
+        wait: bool,
+    ) -> CallVerdict:
         raw_args = dict(arguments or {})
 
         decision = self.policy.evaluate(agent, tool, raw_args)
@@ -282,43 +362,7 @@ class Sentinel:
             tool, raw_args, decision, self.tool_annotations.get(tool)
         )
         if reason is not None:
-            ctx = context or current_call_context() or CallContext()
-            request = ApprovalRequest(
-                agent_id=agent,
-                tool=tool,
-                arguments=safe_args,
-                reason=reason,
-                timeout_seconds=self.config.hitl.timeout_seconds,
-                tenant_id=ctx.tenant_id,
-                session_id=ctx.session_id,
-                request_id=ctx.request_id,
-                traceparent=ctx.traceparent,
-            )
-            requested = CallVerdict(
-                agent_id=agent,
-                tool=tool,
-                decision=AuditDecision.PENDING_APPROVAL,
-                reason=f"approval requested: {reason}",
-                arguments=safe_args,
-                findings=findings,
-                approval_id=request.id,
-            )
-            if not wait:
-                self.broker.register(request)
-                await self.record(requested, context=ctx)
-                return requested
-            await self.record(requested, context=ctx)
-            outcome = await self.gate.review(agent, tool, safe_args, reason, request=request)
-            return CallVerdict(
-                agent_id=agent,
-                tool=tool,
-                decision=outcome.decision,
-                reason=outcome.reason,
-                arguments=safe_args,
-                findings=findings,
-                approver=outcome.approver,
-                approval_id=request.id,
-            )
+            return await self._request_approval(agent, tool, safe_args, findings, reason, ctx, wait)
 
         return CallVerdict(
             agent_id=agent,
@@ -327,6 +371,63 @@ class Sentinel:
             reason=f"{decision.reason} ({decision.rule})",
             arguments=safe_args,
             findings=findings,
+        )
+
+    async def _request_approval(
+        self,
+        agent: str,
+        tool: str,
+        safe_args: dict[str, Any],
+        findings: list[Finding],
+        reason: str,
+        ctx: CallContext,
+        wait: bool,
+        shadow: Mapping[str, Any] | None = None,
+    ) -> CallVerdict:
+        """Record an approval request, then wait for it (``wait=True``) or return it pending.
+
+        ``shadow`` (shadow mode) goes on the verdict that is recorded last, so
+        the ``shadow_blocked`` row is written exactly once.
+        """
+        shadow = dict(shadow or {})
+        request = ApprovalRequest(
+            agent_id=agent,
+            tool=tool,
+            arguments=safe_args,
+            reason=reason,
+            timeout_seconds=self.config.hitl.timeout_seconds,
+            tenant_id=ctx.tenant_id,
+            session_id=ctx.session_id,
+            request_id=ctx.request_id,
+            traceparent=ctx.traceparent,
+        )
+        requested = CallVerdict(
+            agent_id=agent,
+            tool=tool,
+            decision=AuditDecision.PENDING_APPROVAL,
+            reason=f"approval requested: {reason}",
+            arguments=safe_args,
+            findings=findings,
+            approval_id=request.id,
+        )
+        if not wait:
+            # resume_call builds a fresh verdict, so the pending row carries the shadow.
+            requested = requested.model_copy(update=shadow)
+            self.broker.register(request)
+            await self.record(requested, context=ctx)
+            return requested
+        await self.record(requested, context=ctx)
+        outcome = await self.gate.review(agent, tool, safe_args, reason, request=request)
+        return CallVerdict(
+            agent_id=agent,
+            tool=tool,
+            decision=outcome.decision,
+            reason=outcome.reason,
+            arguments=safe_args,
+            findings=findings,
+            approver=outcome.approver,
+            approval_id=request.id,
+            **shadow,
         )
 
     def check_method(
@@ -345,7 +446,38 @@ class Sentinel:
         is checked against the agent's ``skills`` rules. ``scan`` is any
         client-supplied payload (e.g. ``tasks/update`` ``inputResponses``) to
         redact and, when ``scan_inputs_for_injection`` is on, score.
+
+        In shadow mode a block comes back as ``allowed`` with
+        ``shadow_decision``/``shadow_reason`` set, as in :meth:`check_call`.
         """
+        verdict = self._check_method(agent_id, method, target, skill=skill, scan=scan)
+        if not self._shadowed(verdict):
+            return verdict
+        logger.warning(
+            "shadow mode: would block %s %s for %s: %s",
+            method,
+            target,
+            verdict.agent_id,
+            verdict.reason,
+        )
+        return verdict.model_copy(
+            update={
+                "decision": AuditDecision.ALLOWED,
+                "reason": f"allowed in shadow mode (would be {verdict.decision.value})",
+                "shadow_decision": verdict.decision,
+                "shadow_reason": verdict.reason,
+            }
+        )
+
+    def _check_method(
+        self,
+        agent_id: str | None,
+        method: str,
+        target: str,
+        *,
+        skill: str | None = None,
+        scan: Any = None,
+    ) -> CallVerdict:
         agent = self.agent_or_default(agent_id)
         findings: list[Finding] = []
         safe: dict[str, Any] = {}
@@ -390,8 +522,11 @@ class Sentinel:
     def visible_skills(
         self, agent_id: str | None, skills: Iterable[Mapping[str, Any]]
     ) -> list[Mapping[str, Any]]:
-        """Drop ``skills/list`` entries the agent may not read."""
+        """Drop ``skills/list`` entries the agent may not read (none in shadow mode)."""
         from .mcp import skill_path
+
+        if self.policy.enforcement_mode(self.agent_or_default(agent_id)) == "shadow":
+            return list(skills)
 
         out = []
         for entry in skills:
@@ -400,8 +535,13 @@ class Sentinel:
                 out.append(entry)
         return out
 
-    def check_result(self, result: Any) -> ResultCheck:
-        """Redact and score a tool result."""
+    def check_result(self, result: Any, *, agent_id: str | None = None) -> ResultCheck:
+        """Redact and score a tool result.
+
+        Pass ``agent_id`` so that ``enforcement_mode: shadow`` applies: an
+        output that would be withheld is returned (redacted) with
+        ``shadow_reason`` set, and :meth:`record` writes a ``shadow_blocked`` row.
+        """
         scan: ScanResult = self.scanner.scan_output(result)
         inj = self.config.scanner.prompt_injection
         if self.scanner.is_injection(scan.injection_score):
@@ -410,6 +550,18 @@ class Sentinel:
                 f"possible prompt injection in tool output "
                 f"(score {scan.injection_score:.2f}: {', '.join(detectors)})"
             )
+            if (
+                inj.action == "block"
+                and agent_id is not None
+                and self.policy.enforcement_mode(agent_id) == "shadow"
+            ):
+                logger.warning("shadow mode: would withhold output for %s: %s", agent_id, reason)
+                return ResultCheck(
+                    payload=scan.payload,
+                    findings=scan.findings,
+                    injection_score=scan.injection_score,
+                    shadow_reason=reason,
+                )
             if inj.action == "block":
                 return ResultCheck(
                     payload=scan.payload,
@@ -434,7 +586,8 @@ class Sentinel:
         if self.audit is None:
             return
         try:
-            await self.audit.record(self.build_event(verdict, **kwargs))
+            for event in self._events(verdict, kwargs):
+                await self.audit.record(event)
         except Exception:  # pragma: no cover - auditing must never break a call
             logger.exception("failed to write audit event")
 
@@ -443,9 +596,36 @@ class Sentinel:
         if self.audit is None:
             return
         try:
-            self.audit.record_sync(self.build_event(verdict, **kwargs))
+            for event in self._events(verdict, kwargs):
+                self.audit.record_sync(event)
         except Exception:  # pragma: no cover - auditing must never break a call
             logger.exception("failed to write audit event")
+
+    def _events(self, verdict: CallVerdict, kwargs: dict[str, Any]) -> list[AuditEvent]:
+        """The rows :meth:`record` writes: any ``shadow_blocked`` rows, then the call's own."""
+        events: list[AuditEvent] = []
+        shadows: list[tuple[AuditDecision, str]] = []
+        if verdict.shadow_decision is not None and verdict.shadow_reason is not None:
+            shadows.append((verdict.shadow_decision, verdict.shadow_reason))
+        check: ResultCheck | None = kwargs.get("result_check")
+        if check is not None and check.shadow_reason is not None:
+            shadows.append((AuditDecision.BLOCKED_INJECTION, check.shadow_reason))
+        if kwargs.get("decision") is AuditDecision.SHADOW_BLOCKED:
+            # The caller writes the shadow row itself (e.g. a method the proxy forwards).
+            event = self.build_event(verdict, **kwargs)
+            if verdict.shadow_decision is not None:
+                event.labels["shadow_decision"] = verdict.shadow_decision.value
+            return [event]
+        if shadows:
+            base = {k: v for k, v in kwargs.items() if k not in ("decision", "reason", "result")}
+            for would_be, reason in shadows:
+                event = self.build_event(
+                    verdict, decision=AuditDecision.SHADOW_BLOCKED, reason=reason, **base
+                )
+                event.labels["shadow_decision"] = would_be.value
+                events.append(event)
+        events.append(self.build_event(verdict, **kwargs))
+        return events
 
     def build_event(
         self,
@@ -612,7 +792,7 @@ class Sentinel:
                 context=ctx,
             )
             raise
-        check = self.check_result(result)
+        check = self.check_result(result, agent_id=verdict.agent_id)
         latency = (time.perf_counter() - started) * 1000
         if check.blocked:
             await self.record(
@@ -760,7 +940,7 @@ class Sentinel:
                 context=ctx,
             )
             raise
-        check = self.check_result(result)
+        check = self.check_result(result, agent_id=verdict.agent_id)
         latency = (time.perf_counter() - started) * 1000
         if check.blocked:
             self.record_sync(

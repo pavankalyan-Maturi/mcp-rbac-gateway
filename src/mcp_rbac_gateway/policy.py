@@ -33,7 +33,7 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Any
 
-from .config import AgentPolicy, ArgumentConstraint, SentinelConfig
+from .config import AgentPolicy, ArgumentConstraint, EnforcementMode, SentinelConfig
 from .models import PolicyAction, PolicyDecision
 
 __all__ = ["EffectivePolicy", "PolicyEngine", "as_text", "compile_regex", "match_any"]
@@ -81,6 +81,8 @@ class EffectivePolicy:
     method_deny: list[str] = field(default_factory=list)
     skill_allow: list[str] = field(default_factory=list)
     skill_deny: list[str] = field(default_factory=list)
+    enforcement_mode: EnforcementMode | None = None
+    """The first ``enforcement_mode`` set along the chain; None means the top-level one."""
 
 
 class PolicyEngine:
@@ -122,8 +124,14 @@ class PolicyEngine:
         out.method_deny.extend(agent.methods.deny)
         out.skill_allow.extend(agent.skills.allow)
         out.skill_deny.extend(agent.skills.deny)
+        if out.enforcement_mode is None:
+            out.enforcement_mode = agent.enforcement_mode
         for parent in agent.inherits:
             self._flatten(parent, out, seen)
+
+    def enforcement_mode(self, agent_id: str | None) -> EnforcementMode:
+        """``enforce`` or ``shadow`` for this agent (per-agent override, else top level)."""
+        return self.effective_policy(agent_id).enforcement_mode or self.config.enforcement_mode
 
     # ------------------------------------------------------------------ checks
 

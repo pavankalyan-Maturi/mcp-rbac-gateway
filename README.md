@@ -43,6 +43,7 @@ Both paths share the same engine, so a rule behaves the same way whichever route
 - [Architecture](#architecture)
 - [Configuration: `sentinel.yaml`](#configuration-sentinelyaml)
 - [Policy & RBAC](#policy--rbac)
+- [Shadow mode](#shadow-mode)
 - [Security scanner](#security-scanner)
 - [Human-in-the-loop approvals](#human-in-the-loop-approvals)
 - [Stateless MCP (2026-07-28)](#stateless-mcp-2026-07-28)
@@ -282,6 +283,7 @@ from the environment.
 | --- | --- | --- |
 | `default_agent` | `default` | Policy applied to agents not listed in `agents`. |
 | `default_action` | `deny` | Outcome for tools that no allow/deny rule mentions. |
+| `enforcement_mode` | `enforce` | `enforce` blocks denied calls. `shadow` lets them run and logs a `shadow_blocked` row instead. See [Shadow mode](#shadow-mode). |
 | `agents.<name>.allow` / `deny` | `[]` | Tool-name globs (`fnmatch`, case-sensitive). |
 | `agents.<name>.inherits` | `[]` | Parent agents whose rules are merged in. |
 | `agents.<name>.require_approval` | `[]` | Tool globs that need a human. |
@@ -289,6 +291,7 @@ from the environment.
 | `agents.<name>.methods.allow` / `deny` | `[]` | Globs of JSON-RPC methods other than `tools/call` (`tasks/*`, `skills/get`, `prompts/get` ...). Deny wins. With no `allow` list, unmentioned methods are allowed. |
 | `agents.<name>.skills.allow` / `deny` | `[]` | Globs of skill paths (`skill://<path>/SKILL.md`). Unmentioned skills follow `default_action`. |
 | `agents.<name>.token_env` | - | Env var holding this agent's token for the HTTP proxy. |
+| `agents.<name>.enforcement_mode` | inherited | Overrides `enforcement_mode` for this agent. Unset: the first value along `inherits`, else the top-level one. |
 | `scanner.redact_inputs` / `redact_outputs` | `true` | Redact tool arguments / results. |
 | `scanner.input_detectors` | secrets only | Detectors applied to arguments. |
 | `scanner.output_detectors` | all | Detectors applied to results. |
@@ -394,6 +397,55 @@ $ mcp-rbac-gateway check -a researcher read_file '{"path": "/workspace/../etc/pa
 │ rule     agents.researcher.arguments[read_file].path                       │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
+
+## Shadow mode
+
+Roll out a new or stricter policy without breaking agents that are already running.
+With `enforcement_mode: shadow`, a call that would be blocked still runs, and the audit
+trail gets a `shadow_blocked` row with the exact denial reason and the rule that matched.
+Read the report, fix the policy or the agent, then switch to `enforce`.
+
+```yaml
+enforcement_mode: enforce        # the default, for every agent
+agents:
+  billing-bot:
+    enforcement_mode: shadow     # trial the new rules on this agent only
+    allow: ["invoices_*"]
+    deny: ["invoices_delete"]
+```
+
+What shadow mode lets through:
+
+- policy denials: `deny`, `allow`/`default_action`, argument constraints, `methods`
+  and `skills` rules;
+- prompt-injection blocks, in arguments (`scan_inputs_for_injection`) and in tool output
+  (the output reaches the agent, still redacted);
+- any other automatic block, such as rate limits, because shadow mode applies to every
+  automatic block rather than a fixed list.
+
+What it does not change:
+
+- **Approvals still apply.** A call matching `require_approval`, `hitl.tools`, `hitl.rules`
+  or `destructiveHint` waits for a human, even if policy would have denied it. A human's
+  `denied_by_human` or `approval_timeout` is never shadowed.
+- **Redaction still applies.** Secrets are redacted from arguments and results as usual.
+- `tools/list` and `skills/list` are **not** filtered for a shadow agent, because hiding a
+  tool would change what the agent does.
+
+Each would-be block writes two rows: the `shadow_blocked` row (its `labels` hold
+`shadow_decision`, for example `blocked_policy`) and the call's own outcome (`allowed`,
+`error` ...). In Python the verdict shows the same thing:
+
+```python
+v = await sentinel.check_call("billing-bot", "invoices_delete", {"id": 7})
+v.allowed          # True
+v.shadow_decision  # AuditDecision.BLOCKED_POLICY
+v.shadow_reason    # "tool 'invoices_delete' is denied for agent 'billing-bot' (agents.billing-bot.deny[invoices_delete])"
+```
+
+`mcp-rbac-gateway report` shows these in a yellow **Shadow mode: would-be blocks** panel,
+grouped by agent, tool and reason. They are kept out of every `blocked` count and block
+rate, because those calls ran; `report --json` has them as `shadow_blocked` and `shadow`.
 
 ## Security scanner
 
@@ -790,6 +842,10 @@ Every call produces one row in SQLite (WAL mode, so `report` can read while a pr
 | `arguments`, `result` | after redaction; `result` only with `log_results: true` |
 | `findings`, `redactions`, `injection_score` | what the scanner found (never the secret itself) |
 | `tenant_id`, `labels`, `approval_id` | from the call's `CallContext`; `approval_id` links the `pending_approval` row to its decision |
+
+A call that shadow mode let through also has a `shadow_blocked` row (see
+[Shadow mode](#shadow-mode)). `summary()` and `report` count calls, so neither
+`pending_approval` nor `shadow_blocked` rows add to the call or block totals.
 
 Since 0.3.0 this is a public schema, versioned with `PRAGMA user_version` and migrated
 forward on open. Columns are only ever added.
