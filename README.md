@@ -18,10 +18,13 @@ YAML file:
 
 ```text
 agent ──► mcp-rbac-gateway ──► MCP server / Python tool
-           ├─ policy     who may call which tool, with which arguments
+           ├─ policy     who may call which tool, with which arguments (enforce or shadow)
+           ├─ limits     per-agent rate limits, runaway-loop detection
            ├─ scanner    redact secrets & PII both ways, catch prompt injection
-           ├─ approval   pause risky calls for a human (CLI, webhook or your own API)
-           └─ audit      every call, decision and latency in SQLite
+           │             (heuristics, plus your own classifier for the gray zone)
+           ├─ approval   pause risky calls for a human (CLI, webhook or your own API),
+           │             with pending requests in memory, SQLite, Redis or Postgres
+           └─ audit      every call, decision and latency in SQLite, optionally hash-chained
 ```
 
 It works in two ways:
@@ -34,6 +37,19 @@ It works in two ways:
 
 Both paths share the same engine, so a rule behaves the same way whichever route a call takes.
 
+### What's new in 0.4.0
+
+| Feature | In one line | Config | Read more |
+| --- | --- | --- | --- |
+| Pluggable injection classifier | Send gray-zone heuristic scores to your own model (ONNX, DeBERTa, LLM judge); fails closed. | `scanner.prompt_injection.classifier_*`, `Sentinel(classifier=...)` | [Plugging in your own injection classifier](#plugging-in-your-own-injection-classifier) |
+| Rate limits and loop detection | Sliding-window limits per tenant, session, agent and tool, and a block on the Nth identical call in a row. | `agents.<name>.rate_limit`, `max_consecutive_identical_calls` | [Rate limits and loop detection](#rate-limits-and-loop-detection) |
+| Shadow mode | Trial a policy on live traffic: would-be blocks run anyway and are logged as `shadow_blocked`. | `enforcement_mode: shadow`, globally or per agent | [Shadow mode](#shadow-mode) |
+| Tamper-evident audit | Optional SHA-256 or HMAC hash chain over audit rows, checked by `verify-audit`. | `audit.tamper_evident`, `audit.signing_key_env` | [Tamper-evident hash chain](#tamper-evident-hash-chain) |
+| Distributed stores | Pending approvals in Redis or Postgres and task ownership in Redis, so replicas on different hosts share them. | `hitl.store: redis\|postgres`, `tasks.store: redis`, `*.store_url` | [Running several replicas](#running-several-replicas) |
+
+Every new feature is off by default, so a 0.3 config behaves the same under 0.4. The
+audit database does change: see [Upgrading from 0.3](#upgrading-from-03).
+
 ---
 
 ## Contents
@@ -43,16 +59,18 @@ Both paths share the same engine, so a rule behaves the same way whichever route
 - [Architecture](#architecture)
 - [Configuration: `sentinel.yaml`](#configuration-sentinelyaml)
 - [Policy & RBAC](#policy--rbac)
-- [Rate limits and loop detection](#rate-limits-and-loop-detection)
 - [Shadow mode](#shadow-mode)
+- [Rate limits and loop detection](#rate-limits-and-loop-detection)
 - [Security scanner](#security-scanner)
 - [Human-in-the-loop approvals](#human-in-the-loop-approvals)
 - [Stateless MCP (2026-07-28)](#stateless-mcp-2026-07-28)
+- [Running several replicas](#running-several-replicas)
 - [Python API & decorator](#python-api--decorator)
 - [Multi-tenant hosts](#multi-tenant-hosts)
 - [Performance](#performance)
 - [Audit trail & dashboard](#audit-trail--dashboard)
 - [CLI reference](#cli-reference)
+- [Upgrading from 0.3](#upgrading-from-03)
 - [Examples](#examples)
 - [Security model and limits](#security-model-and-limits)
 - [Development](#development)
@@ -71,8 +89,9 @@ pip install "mcp-rbac-gateway[redis]"       # Redis approval and task stores (re
 pip install "mcp-rbac-gateway[postgres]"    # Postgres approval store (psycopg 3 + pool)
 ```
 
-
 Requires Python 3.10+. The core depends only on `pydantic`, `pyyaml`, `rich`, `typer` and `httpx`.
+The Redis and Postgres client libraries are imported only when you configure a store that
+needs them, and an injection classifier brings its own runtime.
 
 ## Quick start
 
@@ -163,6 +182,46 @@ mcp-rbac-gateway report --since 24h
   ...
 ```
 
+
+### 4. Turn on what production needs
+
+Each 0.4.0 feature is one or two keys. This is a starting point for a gateway that runs
+as several replicas behind a load balancer:
+
+```yaml
+enforcement_mode: shadow            # first week: log would-be blocks, block nothing
+agents:
+  support-bot:
+    allow: ["read_*", "search_*", "run_sql"]
+    rate_limit: 60/minute           # per tool, per tenant + session + agent
+    max_consecutive_identical_calls: 3
+    arguments:
+      run_sql:
+        rate_limit: 10/minute
+        query: { pattern: '(?is)\s*select\b.*' }
+scanner:
+  prompt_injection:
+    classifier_min_score: 0.30      # used only if you pass Sentinel(classifier=...)
+hitl:
+  mode: api
+  store: redis                      # or postgres; pending approvals shared by replicas
+  store_url: ${SENTINEL_REDIS_URL}
+tasks:
+  store: redis
+  store_url: ${SENTINEL_REDIS_URL}
+audit:
+  tamper_evident: true
+  signing_key_env: AUDIT_HMAC_KEY
+```
+
+```bash
+pip install "mcp-rbac-gateway[server,redis]"
+mcp-rbac-gateway report --since 24h     # the yellow shadow panel lists what would be blocked
+mcp-rbac-gateway verify-audit -c sentinel.yaml
+```
+
+When the shadow panel shows only blocks you want, change `enforcement_mode` to `enforce`.
+
 ---
 
 ## Architecture
@@ -184,20 +243,31 @@ flowchart LR
         T4["StatelessHttpProxy<br/>MCP 2026-07-28"]
         T3["@guard decorator"]
         I["MessageInterceptor<br/>JSON-RPC inspection"]
-        S["Sentinel engine"]
+        S["Sentinel engine<br/>(enforce / shadow)"]
         P["PolicyEngine<br/>policy.py"]
+        LIM["CallLimiter<br/>limiter.py"]
         SC["Scanner<br/>scanner.py"]
-        H["ApprovalGate<br/>hitl.py"]
-        AU[("AuditLog<br/>SQLite")]
+        CL["InjectionClassifier<br/>(yours, optional)"]
+        H["ApprovalGate + Broker<br/>hitl.py"]
+        TR["TaskRegistry<br/>mcp.py"]
+        AU[("AuditLog<br/>SQLite, optional hash chain")]
         T1 --> I
         T2 --> I
         T4 --> I
         I --> S
+        I --> TR
         T3 --> S
         S --> P
+        S --> LIM
         S --> SC
+        SC -. "gray zone" .-> CL
         S --> H
         S --> AU
+    end
+
+    subgraph Stores["Shared state (optional)"]
+        AS[("ApprovalStore<br/>memory / SQLite / Redis / Postgres")]
+        TS[("TaskStore<br/>memory / Redis")]
     end
 
     subgraph Upstream
@@ -211,10 +281,22 @@ flowchart LR
     A1 --> T4 --> U2
     A2 --> T3 --> U3
     A3 --> T3
+    H --> AS
+    TR --> TS
     H -.->|"prompt"| Human(("Human"))
     H -.->|"POST"| W["Webhook / Slack relay"]
-    AU --> R["mcp-rbac-gateway report"]
+    AU --> R["report / verify-audit"]
 ```
+
+What lives where:
+
+| State | Where | Shared between replicas? |
+| --- | --- | --- |
+| Policy, scanner rules | `sentinel.yaml`, loaded into each process | Yes, if every replica loads the same file |
+| Pending approvals | `hitl.store`: `memory`, `sqlite`, `redis` or `postgres` | `sqlite` on one host or volume; `redis` and `postgres` on any host |
+| Task ownership | `tasks.store`: `memory` or `redis` | Only with `redis` |
+| Rate-limit and loop counters | `CallLimiter`, in memory | **No.** Each process counts its own traffic |
+| Audit trail and hash chain | the SQLite file at `audit.path` | Only by processes that share that file |
 
 ### Life of a tool call
 
@@ -223,6 +305,7 @@ sequenceDiagram
     autonumber
     participant Agent
     participant Proxy as mcp-rbac-gateway
+    participant Judge as Your classifier
     participant Human
     participant Server as MCP server
     participant DB as Audit DB
@@ -230,26 +313,38 @@ sequenceDiagram
     Agent->>Proxy: tools/list
     Proxy->>Server: tools/list
     Server-->>Proxy: all tools + annotations
-    Proxy-->>Agent: only the tools this agent may call
+    Proxy-->>Agent: only the tools this agent may call (shadow agents see all)
 
     Agent->>Proxy: tools/call delete_file {path}
     Proxy->>Proxy: policy: allow/deny globs, argument regexes
     Proxy->>Proxy: scanner: redact secrets in arguments
+    Proxy->>Proxy: limits: rate window and identical-call streak
     alt needs approval
+        Proxy->>DB: pending_approval
         Proxy->>Human: approve delete_file? (redacted args)
         Human-->>Proxy: approve / deny / timeout
     end
-    alt blocked
-        Proxy->>DB: blocked_policy / denied_by_human / approval_timeout
+    alt blocked (enforce mode)
+        Proxy->>DB: blocked_policy / blocked_rate_limit / blocked_loop /<br/>denied_by_human / approval_timeout
         Proxy-->>Agent: isError: "[mcp-rbac-gateway] Tool call blocked ..."
-    else allowed
+    else allowed (or an automatic block in shadow mode)
+        opt shadow mode
+            Proxy->>DB: shadow_blocked (the would-be decision and reason)
+        end
         Proxy->>Server: tools/call (sanitised arguments)
         Server-->>Proxy: result
         Proxy->>Proxy: scanner: redact output, score prompt injection
+        opt heuristic score in the gray zone
+            Proxy->>Judge: classify(redacted text)
+            Judge-->>Proxy: score 0..1 (error or timeout fails closed)
+        end
         Proxy->>DB: allowed / approved / blocked_injection + latency
         Proxy-->>Agent: redacted result (or withheld)
     end
 ```
+
+With `audit.tamper_evident: true`, every row written above also gets `prev_hash` and
+`row_hash`.
 
 ### Decision order
 
@@ -261,7 +356,8 @@ flowchart TD
     AL -- "no, default_action=deny" --> X1
     AL -- yes --> ARG{"argument constraints pass?"}
     ARG -- no --> X1
-    ARG -- yes --> RED["redact secrets in arguments"]
+    ARG -- yes --> RED["redact secrets in arguments<br/>(+ injection score if scan_inputs_for_injection)"]
+    RED -- "injection in arguments" --> X7["BLOCKED_INJECTION"]
     RED --> LIM{"rate_limit used up, or<br/>too many identical calls in a row?"}
     LIM -- "rate limit" --> X5["BLOCKED_RATE_LIMIT<br/>(retryable)"]
     LIM -- "loop" --> X6["BLOCKED_LOOP"]
@@ -271,11 +367,21 @@ flowchart TD
     HU -- timeout --> X3["APPROVAL_TIMEOUT"]
     HU -- approve --> RUN
     APP -- no --> RUN["call upstream tool"]
-    RUN --> OUT["redact output + injection score"]
-    OUT --> INJ{"score ≥ threshold<br/>and action=block?"}
+    RUN --> OUT["redact output + heuristic injection score"]
+    OUT --> GZ{"score in<br/>[classifier_min_score, threshold)<br/>and a classifier is set?"}
+    GZ -- yes --> CLS["combine with classifier score<br/>(max or noisy_or)"]
+    GZ -- no --> INJ
+    CLS --> INJ{"score ≥ threshold<br/>and action=block?"}
     INJ -- yes --> X4["BLOCKED_INJECTION<br/>(output withheld)"]
     INJ -- no --> OK["ALLOWED / APPROVED"]
 ```
+
+In **shadow mode** the automatic blocks (`BLOCKED_POLICY`, `BLOCKED_INJECTION`,
+`BLOCKED_RATE_LIMIT`, `BLOCKED_LOOP`) do not stop the call: the gateway writes a
+`shadow_blocked` row with the first block it hit and lets the call run. The pre-call checks
+after that first block are skipped, except approval: a shadowed call still waits for a
+human when an approval rule matches, and `DENIED_BY_HUMAN` and `APPROVAL_TIMEOUT` are
+never shadowed. The output is still redacted and scanned. See [Shadow mode](#shadow-mode).
 
 ---
 
@@ -315,7 +421,7 @@ from the environment.
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
 | `hitl.store` | `memory` | Where pending approvals live: `memory` (this process), `sqlite` (survives restarts, shared by every process using the file), or `redis` / `postgres` (shared by replicas on any host). |
 | `hitl.store_path` | `audit.path` | SQLite file for `store: sqlite`. |
-| `hitl.store_url` | - | `redis://…` or `postgresql://…` for `store: redis` / `postgres`. Use `${VAR}` for the password. |
+| `hitl.store_url` | - | `redis://…` or `postgresql://…` for `store: redis` / `postgres`. Required for those stores; loading fails without it. Use `${VAR}` for the password. |
 | `hitl.timeout_seconds` | `300` | After this, the call is blocked (`approval_timeout`). |
 | `hitl.tools` | `[]` | Tool globs that always need approval, for every agent. |
 | `hitl.rules` | `[]` | `{tool, when: {arg: regex}, reason}` for approval that depends on arguments. |
@@ -329,11 +435,17 @@ from the environment.
 | `audit.signing_key_env` | - | Env var holding an HMAC-SHA256 key for the chain. Unset: plain SHA-256. If named but not set, the audit log refuses to start. |
 | `tasks.bind_to_agent` | `true` | Only the agent whose `tools/call` created a task may get, update or cancel it. |
 | `tasks.ttl_seconds` | `3600` | How long the gateway remembers which agent owns a task. |
-| `tasks.store` / `store_url` | `memory` / - | `redis` shares task ownership between replicas, so task requests need no sticky routing. |
+| `tasks.store` / `store_url` | `memory` / - | `memory` or `redis`. `redis` shares task ownership between replicas, so task requests need no sticky routing; it needs `store_url`. |
 | `upstream.command` / `url` | - | Default upstream for `wrap` / `serve` / `proxy-http`. |
 
 The full annotated example is in [`examples/sentinel.yaml`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/examples/sentinel.yaml), and
 `mcp-rbac-gateway init` writes another one.
+
+Keys added in 0.4.0: `enforcement_mode` (top level and per agent), `rate_limit` and
+`max_consecutive_identical_calls` (per agent and per `arguments` glob), the
+`classifier_*` keys under `scanner.prompt_injection`, `hitl.store: redis | postgres` with
+`hitl.store_url`, `tasks.store` and `tasks.store_url`, and `audit.tamper_evident` with
+`audit.signing_key_env`. All of them default to the 0.3 behaviour.
 
 ## Policy & RBAC
 
@@ -415,6 +527,84 @@ $ mcp-rbac-gateway check -a researcher read_file '{"path": "/workspace/../etc/pa
 ╰────────────────────────────────────────────────────────────────────────────╯
 ```
 
+## Shadow mode
+
+Roll out a new or stricter policy without breaking agents that are already running.
+With `enforcement_mode: shadow`, a call that would be blocked still runs, and the audit
+trail gets a `shadow_blocked` row with the exact denial reason and the rule that matched.
+Read the report, fix the policy or the agent, then switch to `enforce`.
+
+```yaml
+enforcement_mode: enforce        # the default, for every agent
+agents:
+  billing-bot:
+    enforcement_mode: shadow     # trial the new rules on this agent only
+    allow: ["invoices_*"]
+    deny: ["invoices_delete"]
+```
+
+What shadow mode lets through:
+
+- policy denials: `deny`, `allow`/`default_action`, argument constraints, `methods`
+  and `skills` rules;
+- prompt-injection blocks, in arguments (`scan_inputs_for_injection`) and in tool output
+  (the output reaches the agent, still redacted);
+- rate limits (`blocked_rate_limit`) and runaway-loop blocks (`blocked_loop`), see
+  [Rate limits and loop detection](#rate-limits-and-loop-detection);
+- any automatic block added later, because shadow mode applies to every automatic block
+  rather than a fixed list.
+
+What it does not change:
+
+- **Approvals still apply.** A call matching `require_approval`, `hitl.tools`, `hitl.rules`
+  or `destructiveHint` waits for a human, even if policy would have denied it. A human's
+  `denied_by_human` or `approval_timeout` is never shadowed.
+- **Redaction still applies.** Secrets are redacted from arguments and results as usual.
+- `tools/list` and `skills/list` are **not** filtered for a shadow agent, because hiding a
+  tool would change what the agent does.
+
+Each would-be block writes two rows: the `shadow_blocked` row (its `labels` hold
+`shadow_decision`, for example `blocked_policy`) and the call's own outcome (`allowed`,
+`error` ...). In Python the verdict shows the same thing:
+
+```python
+v = await sentinel.check_call("billing-bot", "invoices_delete", {"id": 7})
+v.allowed          # True
+v.shadow_decision  # AuditDecision.BLOCKED_POLICY
+v.shadow_reason    # "tool 'invoices_delete' is denied for agent 'billing-bot' (agents.billing-bot.deny[invoices_delete])"
+```
+
+`mcp-rbac-gateway report` shows these in a yellow **Shadow mode: would-be blocks** panel,
+grouped by agent, tool and reason. They are kept out of every `blocked` count and block
+rate, because those calls ran; `report --json` has them as `shadow_blocked` and `shadow`.
+
+**One block per call.** A shadowed call records the first check that would have stopped
+it. A call that policy denies is not then rate-limited or loop-checked, so fix the policy
+denials first; the limit and loop blocks show up once policy lets the call through.
+
+**With the other 0.4.0 features.**
+
+- *Rate limits:* an over-limit call in shadow mode runs, gets a `shadow_blocked` row with
+  `labels.shadow_decision: blocked_rate_limit`, and is not counted against the window,
+  just as a refused call is not counted in enforce mode. The shadow panel therefore shows
+  the refusals that `enforce` would produce for the same traffic.
+- *Injection classifier:* a gray-zone payload that the classifier pushes over the
+  threshold is shadowed like any other injection block, so shadow mode is also a safe way
+  to see what a new classifier would withhold before you trust it.
+- *Hash chain:* `shadow_blocked` rows are chained like every other row. The chain covers
+  their `decision` and `reason`, but not `labels`, so the would-be decision name itself is
+  not protected; the reason text is.
+
+**A rollout recipe.**
+
+1. Add the new rules with `enforcement_mode: shadow` on the agents they affect.
+2. Run for a representative period, then read `mcp-rbac-gateway report --since 7d`, or
+   `AuditLog(path).query(decision="shadow_blocked")` for the exact reasons.
+3. For each would-be block, either fix the rule (it was a false positive) or fix the
+   agent (it really was doing something it should not).
+4. Remove the per-agent override, or set it to `enforce`. `check-policy` marks shadow
+   denials as `deny (shadow)`, so you can confirm which agents are still in shadow mode.
+
 ## Rate limits and loop detection
 
 Agents get stuck. A model that misreads a tool result can call the same tool with the same
@@ -479,57 +669,6 @@ denied calls never use up a budget. Counts live in memory in each `Sentinel`
 (`sentinel.limiter`); with several gateway processes, each enforces the limit on its own
 traffic. Call `sentinel.limiter.reset(session_id=...)` when a conversation ends to free its
 state early; otherwise the least recently used keys are dropped beyond 100,000.
-
-## Shadow mode
-
-Roll out a new or stricter policy without breaking agents that are already running.
-With `enforcement_mode: shadow`, a call that would be blocked still runs, and the audit
-trail gets a `shadow_blocked` row with the exact denial reason and the rule that matched.
-Read the report, fix the policy or the agent, then switch to `enforce`.
-
-```yaml
-enforcement_mode: enforce        # the default, for every agent
-agents:
-  billing-bot:
-    enforcement_mode: shadow     # trial the new rules on this agent only
-    allow: ["invoices_*"]
-    deny: ["invoices_delete"]
-```
-
-What shadow mode lets through:
-
-- policy denials: `deny`, `allow`/`default_action`, argument constraints, `methods`
-  and `skills` rules;
-- prompt-injection blocks, in arguments (`scan_inputs_for_injection`) and in tool output
-  (the output reaches the agent, still redacted);
-- rate limits (`blocked_rate_limit`) and runaway-loop blocks (`blocked_loop`), see
-  [Rate limits and loop detection](#rate-limits-and-loop-detection);
-- any automatic block added later, because shadow mode applies to every automatic block
-  rather than a fixed list.
-
-What it does not change:
-
-- **Approvals still apply.** A call matching `require_approval`, `hitl.tools`, `hitl.rules`
-  or `destructiveHint` waits for a human, even if policy would have denied it. A human's
-  `denied_by_human` or `approval_timeout` is never shadowed.
-- **Redaction still applies.** Secrets are redacted from arguments and results as usual.
-- `tools/list` and `skills/list` are **not** filtered for a shadow agent, because hiding a
-  tool would change what the agent does.
-
-Each would-be block writes two rows: the `shadow_blocked` row (its `labels` hold
-`shadow_decision`, for example `blocked_policy`) and the call's own outcome (`allowed`,
-`error` ...). In Python the verdict shows the same thing:
-
-```python
-v = await sentinel.check_call("billing-bot", "invoices_delete", {"id": 7})
-v.allowed          # True
-v.shadow_decision  # AuditDecision.BLOCKED_POLICY
-v.shadow_reason    # "tool 'invoices_delete' is denied for agent 'billing-bot' (agents.billing-bot.deny[invoices_delete])"
-```
-
-`mcp-rbac-gateway report` shows these in a yellow **Shadow mode: would-be blocks** panel,
-grouped by agent, tool and reason. They are kept out of every `blocked` count and block
-rate, because those calls ran; `report --json` has them as `shadow_blocked` and `shadow`.
 
 ## Security scanner
 
@@ -767,55 +906,6 @@ By default the task map lives in memory. Behind several gateway replicas, set
 `tasks.store: redis` (see [Running several replicas](#running-several-replicas)), or route
 on `Mcp-Name` so that polls reach the replica that saw the task.
 
-### Running several replicas
-
-A stateless gateway scales by adding replicas behind a plain load balancer. Two pieces of
-state must then be shared: pending approvals and task ownership.
-
-```bash
-pip install "mcp-rbac-gateway[server,redis]"      # or [server,postgres] for approvals
-```
-
-```yaml
-hitl:
-  mode: api
-  store: redis                              # or: postgres
-  store_url: ${SENTINEL_REDIS_URL}          # postgresql://user:${PGPASSWORD}@db/sentinel
-tasks:
-  store: redis
-  store_url: ${SENTINEL_REDIS_URL}
-```
-
-| Store | Atomic decision | How a waiting call learns of it |
-| --- | --- | --- |
-| `RedisApprovalStore` | A Lua script: only a request still `pending` and unexpired is changed | Redis pub/sub on `{prefix}:approvals` |
-| `PostgresApprovalStore` | `UPDATE … WHERE id = %s AND status = 'pending' AND expires_at > now` | `pg_notify` in the same transaction, `LISTEN` on one connection per event loop |
-| `RedisTaskStore` | One key per task, with a Redis TTL | (no waiting) |
-
-- A decision made on any replica wakes the waiting call at once, not on the next poll. If
-  a message is lost, the waiter still re-reads the store at its poll interval.
-- The Postgres store creates its table (`mcp_rbac_gateway_approvals`) on first use. Pass
-  `create_schema=False` if your migrations own it.
-- Redis keys share the hash tag `{mcp-rbac-gateway}`, so they live in one slot on Redis
-  Cluster. Decided requests are kept for an hour after their deadline, then Redis drops
-  them.
-- The client libraries are imported only when such a store is created; the core install
-  doesn't need them.
-
-In code, pass the stores yourself:
-
-```python
-from mcp_rbac_gateway import (
-    ApprovalBroker, PostgresApprovalStore, RedisTaskStore, Sentinel,
-)
-
-sentinel = Sentinel(
-    config,
-    broker=ApprovalBroker(PostgresApprovalStore("postgresql://app@db/sentinel")),
-    task_store=RedisTaskStore("redis://cache:6379/0"),
-)
-```
-
 **Skills** ([`io.modelcontextprotocol/skills`](https://modelcontextprotocol.io/extensions/skills/overview)).
 `skills/list` is filtered per agent, like `tools/list`. `skills/get`, `resources/read` and
 `resources/directory/read` on `skill://` URIs need a matching `skills` rule. Skill content
@@ -831,6 +921,91 @@ agents:
     methods:
       deny: ["tasks/cancel"]                # this agent may poll tasks but not cancel them
 ```
+
+## Running several replicas
+
+A stateless gateway scales by adding replicas behind a plain load balancer. Each replica
+loads the same `sentinel.yaml`, so policy needs no coordination. Two pieces of runtime
+state must be shared, and 0.4.0 can keep both outside the process:
+
+- **pending approvals**, so a human can approve on any replica and the waiting call, on
+  whichever replica holds it, wakes up;
+- **task ownership**, so `tasks/get`, `tasks/update` and `tasks/cancel` work on any
+  replica, not only the one that saw the `tools/call` that created the task.
+
+```bash
+pip install "mcp-rbac-gateway[server,redis]"      # or [server,postgres] for approvals
+```
+
+```yaml
+hitl:
+  mode: api
+  store: redis                              # or: postgres
+  store_url: ${SENTINEL_REDIS_URL}          # postgresql://user:${PGPASSWORD}@db/sentinel
+tasks:
+  store: redis
+  store_url: ${SENTINEL_REDIS_URL}
+```
+
+**Which approval store?**
+
+| `hitl.store` | Survives a restart | Shared by | Waiters learn of a decision |
+| --- | --- | --- | --- |
+| `memory` (default) | no | this process only | at once (in-process future) |
+| `sqlite` | yes | processes on one host or one shared volume | store re-read at the poll interval, 50 ms backing off to 1 s |
+| `redis` | yes (with Redis persistence) | replicas on any host | Redis pub/sub, at once |
+| `postgres` | yes | replicas on any host | `LISTEN/NOTIFY`, at once |
+
+How the shared stores work:
+
+| Store | Atomic decision | How a waiting call learns of it |
+| --- | --- | --- |
+| `RedisApprovalStore` | A Lua script: only a request still `pending` and unexpired is changed | Redis pub/sub on `{prefix}:approvals` |
+| `PostgresApprovalStore` | `UPDATE … WHERE id = %s AND status = 'pending' AND expires_at > now` | `pg_notify` in the same transaction, `LISTEN` on one connection per event loop |
+| `RedisTaskStore` | One key per task, with a Redis TTL | (no waiting) |
+
+- Of two replicas deciding the same request at once, exactly one wins and the other gets
+  `409`, as with SQLite.
+- A decision made on any replica wakes the waiting call at once: the broker waits on its
+  own future and on the store's `wait_for_change()` (pub/sub or `NOTIFY`) together. If a
+  message is lost, the waiter still re-reads the store at its poll interval (50 ms,
+  backing off to 1 s).
+- The Postgres store creates its table (`mcp_rbac_gateway_approvals`) on first use. Pass
+  `create_schema=False` if your migrations own it. If you pass your own `pool=`, also pass
+  the `dsn`, because `LISTEN` needs its own connection; without it waiters poll.
+- Approval keys in Redis share the hash tag `{mcp-rbac-gateway}`, so they live in one slot
+  on Redis Cluster. Decided requests are kept for an hour after their deadline, then Redis
+  drops them.
+- Task ownership has no Postgres store; use Redis, or sticky routing on `Mcp-Name`.
+- The client libraries are imported only when such a store is created; the core install
+  doesn't need them. `Sentinel.close()` closes the stores it built from the config, but
+  not stores you pass in.
+
+In code, pass the stores yourself:
+
+```python
+from mcp_rbac_gateway import (
+    ApprovalBroker, PostgresApprovalStore, RedisTaskStore, Sentinel,
+)
+
+sentinel = Sentinel(
+    config,
+    broker=ApprovalBroker(PostgresApprovalStore("postgresql://app@db/sentinel")),
+    task_store=RedisTaskStore("redis://cache:6379/0"),
+)
+```
+
+**What is still per replica.** Know these before you scale out:
+
+- **Rate limits and loop detection** are counted in memory by each process. With N
+  replicas and no sticky routing, an agent can make up to N times `rate_limit` calls, and
+  a loop is only caught when the repeats land on the same replica. Route by session (for
+  example on a session header or cookie) if you need tighter limits.
+- **The audit trail** is a SQLite file per `audit.path`. Replicas on different hosts write
+  different files, each with its own hash chain, so `report` and `verify-audit` run per
+  file. Ship rows to central storage if you need one view.
+- **The `tools/list` annotation cache** (for `destructiveHint`) fills per process from the
+  `tools/list` responses that replica has seen.
 
 ## Python API & decorator
 
@@ -873,6 +1048,15 @@ except ToolBlockedError as exc:
   `sentinel.record(...)`, `sentinel.call(tool, args, fn)`, `sentinel.visible_tools(...)`,
   `sentinel.needs_approval(...)`, plus `PolicyEngine`, `Scanner`, `ApprovalGate` and
   `AuditLog`, which you can use on their own.
+- **0.4.0 additions.** `Sentinel(classifier=..., task_store=...)`;
+  `await sentinel.check_result_async(result)`; `CallVerdict.retry_after_seconds`,
+  `shadow_decision` and `shadow_reason`; `ToolDenial.retry_after_seconds`;
+  `ResultCheck.shadow_reason`; `sentinel.limiter` (a `CallLimiter`, with
+  `reset(tenant_id=..., session_id=...)`); `PolicyEngine.call_limits(agent, tool)` and
+  `enforcement_mode(agent)`; `AuditLog.verify_chain(key=...)` returning a
+  `ChainVerificationResult`; and the stores `RedisApprovalStore`, `PostgresApprovalStore`,
+  `MemoryTaskStore` and `RedisTaskStore` behind the `ApprovalStore` and `TaskStore`
+  protocols.
 
 ## Multi-tenant hosts
 
@@ -1007,6 +1191,18 @@ still queued when the process is killed are lost. Keep `sync` when every row mus
 disk before the call returns. Run the script on your own hardware: disk fsync time
 dominates the `sync` numbers.
 
+What the 0.4.0 features add to that path (not yet in the benchmark table):
+
+- **Rate limits and loop detection:** in-memory dictionary work under one lock, with no
+  I/O. Only agents with a limit configured pay it.
+- **Hash chain:** each write also reads the chain head inside the same `BEGIN IMMEDIATE`
+  transaction and hashes the row. It is still one transaction per row (`sync`) or per
+  batch (`batched`).
+- **Classifier:** nothing for payloads outside the gray zone. Inside it, one call to your
+  model, bounded by `classifier_timeout_seconds`.
+- **Redis and Postgres stores:** network round trips only when a call needs approval or
+  touches a task. Ordinary allowed and denied calls never reach the store.
+
 ## Audit trail & dashboard
 
 Every call produces one row in SQLite (WAL mode, so `report` can read while a proxy writes):
@@ -1023,6 +1219,21 @@ Every call produces one row in SQLite (WAL mode, so `report` can read while a pr
 | `findings`, `redactions`, `injection_score` | what the scanner found (never the secret itself) |
 | `tenant_id`, `labels`, `approval_id` | from the call's `CallContext`; `approval_id` links the `pending_approval` row to its decision |
 | `prev_hash`, `row_hash` | the hash chain, with `audit.tamper_evident: true` (schema 4, 0.4.0) |
+
+The `decision` column takes these values:
+
+| `decision` | Counts as a block | Retryable (`ToolDenial`) | Since |
+| --- | --- | --- | --- |
+| `allowed`, `approved` | no | - | 0.1 |
+| `blocked_policy` | yes | no | 0.1 |
+| `blocked_injection` | yes | no | 0.1 |
+| `denied_by_human` | yes | no | 0.1 |
+| `approval_timeout` | yes | yes | 0.1 |
+| `error` (the tool raised) | no | yes | 0.1 |
+| `pending_approval` (an approval was requested; the decision is a second row) | no | no | 0.3 |
+| `blocked_rate_limit` | yes | yes, after `retry_after_seconds` | 0.4 |
+| `blocked_loop` | yes | no | 0.4 |
+| `shadow_blocked` (shadow mode: would have been blocked, ran anyway) | no | - | 0.4 |
 
 A call that shadow mode let through also has a `shadow_blocked` row (see
 [Shadow mode](#shadow-mode)). `summary()` and `report` count calls, so neither
@@ -1084,6 +1295,12 @@ What it does and does not prove:
   `head_hash` somewhere else (a log line, a ticket, a WORM bucket) to catch that.
 - Rows written before the chain was turned on have no hash and are reported as
   `unchained_rows`. Turning the chain off again later makes new rows show up as breaks.
+- `verify-audit` checks with one key. A file whose rows mix plain SHA-256 and HMAC, or
+  two different keys, does not verify, so start a new `audit.path` when you add or rotate
+  the key.
+- The hash covers the fields listed above. The others (`latency_ms`, `findings`,
+  `labels`, `meta`, `result` ...) are not covered, so an edit to them is not detected.
+- A chain is per database file. Replicas that write different files have separate chains.
 
 ## CLI reference
 
@@ -1092,10 +1309,10 @@ What it does and does not prove:
 | `mcp-rbac-gateway wrap -c CFG [--agent A] [--approval-port P] -- CMD…` | stdio proxy around an MCP server process |
 | `mcp-rbac-gateway serve -c CFG --upstream-url URL [--port 8765]` | HTTP proxy (Streamable HTTP at `/mcp`, legacy SSE at `/sse`), with the approval API when it has a token |
 | `mcp-rbac-gateway proxy-http -c CFG --upstream-url URL [--dual-era]` | stateless Streamable HTTP proxy for MCP 2026-07-28; `--dual-era` also serves 2025-era clients on the same endpoint |
-| `mcp-rbac-gateway report [--db DB] [--since 24h] [--agent A] [--json] [--watch N]` | Rich dashboard |
-| `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]` | check the audit hash chain; exit code 1 and the bad row id if a row was modified or deleted |
+| `mcp-rbac-gateway report [--db DB] [--since 24h] [--agent A] [--json] [--watch N]` | Rich dashboard; shadow-mode would-be blocks get their own yellow panel |
+| `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]` | check the audit hash chain (0.4); exit `0` verified, `1` broken (prints the first bad row id), `2` no database, key not set, or nothing chained |
 | `mcp-rbac-gateway validate -c CFG` | validate the config and print effective policies |
-| `mcp-rbac-gateway check-policy CFG [-t TOOL]… [-a AGENT]…` | each agent's inheritance chain and effective allow/deny/approval, plus a decision per `--tool` |
+| `mcp-rbac-gateway check-policy CFG [-t TOOL]… [-a AGENT]…` | each agent's inheritance chain and effective allow/deny/approval, plus a decision per `--tool`; a shadow agent's denials show as `deny (shadow)` |
 | `mcp-rbac-gateway check TOOL 'JSON' -a AGENT` | dry-run one decision (exit code 1 if denied) |
 | `mcp-rbac-gateway init [PATH]` | write a starter config |
 
@@ -1103,6 +1320,38 @@ What it does and does not prove:
 `/approvals` without a token on purpose.
 
 In `wrap`, stdout carries the MCP protocol, so all logs and prompts go to stderr and `/dev/tty`.
+
+`verify-audit` reads `audit.path` and `audit.signing_key_env` from `-c` (default
+`./sentinel.yaml` when it exists); `--db` and `--key-env` override them. Run it from cron or
+CI and alert on a non-zero exit, and keep the printed `head:` line somewhere the gateway
+host can't write.
+
+## Upgrading from 0.3
+
+Nothing in 0.4.0 is on by default, so a 0.3 `sentinel.yaml` keeps its meaning. Check these
+points before you deploy:
+
+- **The audit database moves to schema version 4.** The first 0.4 process to open it adds
+  the `prev_hash` and `row_hash` columns and sets `PRAGMA user_version = 4`, whether or not
+  `tamper_evident` is on. A 0.3 process then refuses the file ("has schema version 4"), so
+  upgrade every process that shares an audit file together, and back the file up first if
+  you may need to roll back.
+- **New `decision` values:** `blocked_rate_limit`, `blocked_loop` and `shadow_blocked`. If
+  your own SQL, dashboards or alerts on `events` list decisions explicitly, add them. The
+  first two are blocks; `shadow_blocked` is not, and like `pending_approval` it is an extra
+  row next to the call's own row, so exclude it when you count calls.
+- **`report --json` and `AuditSummary`** gain `shadow_blocked` and `shadow`.
+- **`rate_limit` and `max_consecutive_identical_calls` under `arguments.<tool-glob>`** with
+  a scalar value are now limits. A mapping under those names is still a constraint on an
+  argument with that name.
+- **`check_result()` takes `agent_id=`.** Pass it if you call `check_result` yourself, so
+  that a shadow-mode agent's withheld output is shadowed rather than blocked.
+- **Turning on the hash chain** on an existing file leaves the old rows unchained; they
+  are reported as `unchained_rows`, not as breaks.
+- **The `[server]` extra caps `opentelemetry-api` below 1.46**, because FastAPI 0.165's
+  request telemetry fails with 1.46. Pin accordingly if you install FastAPI yourself.
+- **New optional extras:** `[redis]` (`redis>=5.0`) and `[postgres]`
+  (`psycopg[binary,pool]>=3.1`), needed only for those stores.
 
 ## Examples
 
@@ -1136,6 +1385,21 @@ mcp-rbac-gateway is **defence in depth**, not a sandbox.
 - **Rate limits are per process.** `rate_limit` and `max_consecutive_identical_calls` are
   counted in memory, so N replicas allow up to N times the limit in total. They stop
   runaway agents; they are not a billing-grade quota.
+- **Shadow mode enforces nothing.** An agent in `enforcement_mode: shadow` can call every
+  tool its policy would deny, and sees every tool in `tools/list`. Only approvals and
+  redaction still apply. Use it on trial rules, not as a standing configuration for an
+  agent you don't trust.
+- **The audit trail is tamper-evident only when you turn it on**, and then only within its
+  limits: plain SHA-256 can be recomputed by anyone who can write the file, truncation of
+  the newest rows is caught only if you kept the `head_hash`, and columns outside the hash
+  are not covered. See [Tamper-evident hash chain](#tamper-evident-hash-chain).
+- **A classifier is a dependency of your security path.** By default its errors and
+  timeouts fail closed (`classifier_on_error: block`), so an outage of an external judge
+  withholds gray-zone results. That is the safe default; size
+  `classifier_timeout_seconds` for it.
+- **Shared stores are trusted.** Anyone who can write to the Redis or Postgres used for
+  `hitl.store` can approve requests, and anyone who can write `tasks.store` can reassign
+  task ownership. Protect them like the approval API's token.
 - **Fail closed.** Unknown agents get `default_agent`. Unknown tools are denied by
   default. Approval errors and timeouts block the call.
 - JSON-RPC batches are inspected item by item (`serve`, `wrap`); `proxy-http` rejects them. Messages the proxy doesn't need to
@@ -1146,7 +1410,7 @@ See [SECURITY.md](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/ma
 ## Development
 
 ```bash
-pip install -e ".[dev,langgraph]"
+pip install -e ".[dev,langgraph]"   # dev includes redis, psycopg and fakeredis[lua]
 pytest -q          # unit tests, plus integration against mock stdio/HTTP/SSE MCP servers
 python benchmarks/overhead.py
 ruff check src tests examples && mypy src
@@ -1156,5 +1420,11 @@ The integration tests start real `mcp-rbac-gateway wrap` processes and real uvic
 in front of mock MCP servers ([`tests/mock_mcp_server.py`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/tests/mock_mcp_server.py),
 [`tests/mock_http_server.py`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/tests/mock_http_server.py)). They also check that a blocked
 call never reaches the upstream server.
+
+The Redis and Postgres store tests run offline by default: Redis on `fakeredis`, which
+executes the real Lua scripts, and Postgres on a SQLite-backed fake of the psycopg pool.
+To run the same tests against real servers, set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and
+`MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN`. CI does this too, in a separate job with Redis 7 and
+Postgres 16 service containers.
 
 See [CONTRIBUTING.md](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/CONTRIBUTING.md). Released under the [MIT License](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/LICENSE).
