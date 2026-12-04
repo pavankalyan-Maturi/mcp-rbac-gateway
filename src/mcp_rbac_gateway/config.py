@@ -127,6 +127,26 @@ class InjectionConfig(_Strict):
     action: Literal["warn", "block"] = "block"
     threshold: float = Field(default=0.7, ge=0.0, le=1.0)
     extra_patterns: list[CustomPattern] = Field(default_factory=list)
+    classifier_min_score: float = Field(
+        default=0.30,
+        ge=0.0,
+        le=1.0,
+        description="With a classifier plugged in: heuristic scores in "
+        "[classifier_min_score, threshold) are escalated to it. 0.0 sends every payload.",
+    )
+    classifier_combine: Literal["max", "noisy_or"] = Field(
+        default="max",
+        description="How the classifier score joins the heuristic score: max(h, c), or "
+        "noisy_or 1 - (1 - h)(1 - c).",
+    )
+    classifier_timeout_seconds: float = Field(
+        default=5.0, gt=0, description="Longest one classifier call may take."
+    )
+    classifier_on_error: Literal["block", "warn"] = Field(
+        default="block",
+        description="When the classifier raises or times out: block scores the payload as a "
+        "certain injection (fail closed); warn keeps the heuristic score and logs it.",
+    )
 
 
 DEFAULT_INPUT_DETECTORS: tuple[str, ...] = (
