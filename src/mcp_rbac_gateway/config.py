@@ -404,6 +404,19 @@ class AuditConfig(_Strict):
         description="batched: rows that may wait. When full, writers block (rows are never "
         "dropped).",
     )
+    tamper_evident: bool = Field(
+        default=False,
+        description="Hash-chain every row: row_hash covers the previous row's hash and the "
+        "row's canonical fields, so a modified or deleted row breaks the chain. Check it with "
+        "AuditLog.verify_chain() or `mcp-rbac-gateway verify-audit`.",
+    )
+    signing_key_env: str | None = Field(
+        default=None,
+        min_length=1,
+        description="tamper_evident: name of the environment variable holding an HMAC-SHA256 "
+        "key. Without it rows use plain SHA-256, which proves integrity only against edits "
+        "that do not recompute the chain.",
+    )
 
 
 class TasksConfig(_Strict):
