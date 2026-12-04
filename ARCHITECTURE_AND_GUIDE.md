@@ -109,7 +109,7 @@ clean):
 | `context.py` | `CallContext` and `call_context()`: tenant, session, tool-call id and trace context, carried in a context variable. |
 | `models.py` | Shared models: `PolicyDecision`, `CallVerdict`, `AuditDecision`, `Finding`, `ToolDenial`. |
 | `sync.py` | `run_sync`: runs async gateway code from sync code safely, even inside a running event loop. |
-| `cli.py` | Typer + Rich CLI: `wrap`, `serve`, `proxy-http`, `report`, `validate`, `check`, `check-policy`, `init`. |
+| `cli.py` | Typer + Rich CLI: `wrap`, `serve`, `proxy-http`, `report`, `verify-audit`, `validate`, `check`, `check-policy`, `init`. |
 | `__init__.py` | The public API and `__version__`. |
 
 Runtime dependencies are only `pydantic`, `pyyaml`, `typer` and `rich`. The FastAPI,
@@ -548,20 +548,28 @@ by `approval_id`. The columns are:
 | `approver`, `approval_id` | who decided and which request |
 | `arguments`, `result` | stored **after redaction**; `result` only with `log_results: true`; both truncated to `max_payload_chars` |
 | `findings`, `redactions`, `injection_score` | what the scanner found, never the secret itself |
+| `prev_hash`, `row_hash` | the optional hash chain (`audit.tamper_evident`) |
 
 **Properties.**
 
 - **Write-once by API.** The library only ever inserts into `events`. It has no update or
   delete path.
-- **Not tamper-evident.** Rows are not hashed, chained or signed, so anyone who can write
-  the file can change history without detection. For that guarantee, ship rows to
-  append-only storage (a WORM bucket, a SIEM) or add a hash chain.
+- **Optionally tamper-evident.** Off by default. With `audit.tamper_evident: true` each
+  row's `row_hash` is SHA-256 (or HMAC-SHA256 with `audit.signing_key_env`) over the
+  previous row's hash and the row's `ts`, `agent_id`, `tool`, `decision`, `reason`,
+  `arguments`, `tenant_id` and `approval_id`. The head is read and the row inserted in
+  one `BEGIN IMMEDIATE` transaction, so both writers and several processes build one
+  chain. `AuditLog.verify_chain()` and `mcp-rbac-gateway verify-audit` recompute it: a
+  modified row fails at its own id, a deleted row at the next id. Limits: plain SHA-256
+  can be recomputed by anyone who can write the file, and removing the newest rows is
+  only caught if `head_hash` was recorded elsewhere. Without the chain, anyone who can
+  write the file can change history undetected.
 - **Never a second copy of your secrets**, because only redacted arguments are stored.
 - **WAL mode**, so `mcp-rbac-gateway report` can read while a proxy writes.
 - **Writes never block the event loop.** They run in a worker thread (`asyncio.to_thread`).
   `audit.writer: batched` goes further: a bounded queue and one writer thread insert rows in
   batches. A full queue blocks rather than drops, reads flush first, and `close()` flushes.
-- **A public, versioned schema.** `PRAGMA user_version` records the version (currently 3).
+- **A public, versioned schema.** `PRAGMA user_version` records the version (currently 4).
   Older files are migrated forward on open by adding columns, and a file from a newer
   version is refused rather than misread.
 
@@ -725,8 +733,9 @@ Here is why the trail is useful as evidence:
 - Arguments are stored only after redaction.
 - `mcp-rbac-gateway report --json` feeds alerts.
 
-The trail is not tamper-evident (see 2.6). If regulators need that, export rows to
-append-only storage.
+With `audit.tamper_evident: true`, `mcp-rbac-gateway verify-audit` proves no row was
+edited or removed from the middle of the trail (see 2.6). Record the reported
+`head_hash` elsewhere, or export rows to append-only storage, to also catch truncation.
 
 ---
 
@@ -758,7 +767,7 @@ drive the apps in process through `httpx.ASGITransport`.
 | **Core gateway and `@guard`** | `test_gateway.py` (20), `test_sync_api.py` (6), `test_context.py` (7) | Allow, policy block, approval and human denial flows. Guarded async and sync functions (including inside a running loop and via `to_thread`), that the function receives redacted arguments, error recording, concurrency, and that request context lands on every row kind without leaking between tasks. |
 | **Rate limits and loop detection** | `test_limits.py` (48) | Rate-limit parsing and strict config validation, limit keys lifted out of `arguments`, resolution through globs and inheritance, sliding-window resets and retry-after, refused calls costing nothing, separate counts per tool, session, agent and tenant, loop tripping at exactly N and resetting on a different call, canonical argument order, LRU bound and reset, `ToolDenial` hints, audit rows and summaries, the proxy using its session id, and exact admission counts under 50 concurrent coroutines and 16 threads. |
 | **Async HITL approvals** | `test_hitl.py` (12), `test_durable_approvals.py` (14) | Approval reasons from every source, CLI and webhook approvers, timeout fails closed, first-writer-wins under concurrency, approval from a second `Sentinel` sharing the SQLite file, restart while pending, double approve gives `409`, timeout recorded as `approval_timeout`, and the `wait=False` → `resume_call` round trip for approve and deny. |
-| **Audit trail and APIs** | `test_audit.py` (4), `test_audit_api.py` (10), `test_batched_audit.py` (5) | Recording, truncation, summary, concurrent WAL reads, filters by tenant, session and request, keyset pagination that stays stable during writes, a forced tenant scope that ignores a conflicting parameter, host auth on both routers, migration of a 0.2.0 database, refusal of a newer schema, and that the batched writer flushes on read and close and never drops rows. |
+| **Audit trail and APIs** | `test_audit.py` (4), `test_audit_api.py` (10), `test_batched_audit.py` (5), `test_audit_chain.py` (23) | Recording, truncation, summary, concurrent WAL reads, filters by tenant, session and request, keyset pagination that stays stable during writes, a forced tenant scope that ignores a conflicting parameter, host auth on both routers, migration of 0.2.0 and 0.3.0 databases, refusal of a newer schema, that the batched writer flushes on read and close and never drops rows, and that the hash chain stays one chain across writers, threads and processes, catches each edited column and each deleted row at the exact id, rejects the wrong or missing HMAC key, and `verify-audit` exit codes. |
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |
 | **HTTP and stateless proxy integration** | `test_http_proxy.py` (10), `test_stateless_http.py` (25), `test_proxy_hooks.py` (7) | JSON and SSE modes, legacy SSE, batches, token auth, every routing-header check (missing, mismatched, base64, a smuggled tool name), `_meta` audited, task binding and poisoned task results, skill filtering and scanning, `Mcp-Param-*` headers following redaction, context and agent resolvers, fail-closed approval mounting, and dual-era dispatch. |
 | **CLI and examples** | `test_cli.py` (12), `test_examples.py` (5), `test_naming.py` (2) | `validate`, `check`, `report` (table and JSON), `init`, the LangGraph, FastAPI and multi-tenant examples end to end, and that no `mcp_sentinel` module ships. |

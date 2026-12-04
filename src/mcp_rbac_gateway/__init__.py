@@ -11,7 +11,13 @@ from .approvals import (
     MemoryApprovalStore,
     SqliteApprovalStore,
 )
-from .audit import AuditEvent, AuditLog, AuditPage, create_audit_router
+from .audit import (
+    AuditEvent,
+    AuditLog,
+    AuditPage,
+    ChainVerificationResult,
+    create_audit_router,
+)
 from .config import SentinelConfig, load_config
 from .context import CallContext, call_context, current_call_context
 from .gateway import ResultCheck, Sentinel, ToolBlockedError, agent_context, current_agent
@@ -72,6 +78,7 @@ __all__ = [
     "CallVerdict",
     "CallableClassifier",
     "CallbackApprover",
+    "ChainVerificationResult",
     "Finding",
     "MemoryApprovalStore",
     "DualHttpProxy",

@@ -319,6 +319,8 @@ from the environment.
 | `audit.log_arguments` / `log_results` | `true` / `false` | What to store (always after redaction). |
 | `audit.writer` | `sync` | `sync`: one committed transaction per row. `batched`: a bounded queue and a background writer; see [Performance](#performance). |
 | `audit.batch_size` / `flush_interval_ms` / `queue_size` | `100` / `50` / `10000` | Batched writer tuning. A full queue blocks the caller; rows are never dropped. |
+| `audit.tamper_evident` | `false` | Hash-chain every row; check it with `verify-audit`. See [Tamper-evident hash chain](#tamper-evident-hash-chain). |
+| `audit.signing_key_env` | - | Env var holding an HMAC-SHA256 key for the chain. Unset: plain SHA-256. If named but not set, the audit log refuses to start. |
 | `tasks.bind_to_agent` | `true` | Only the agent whose `tools/call` created a task may get, update or cancel it. |
 | `tasks.ttl_seconds` | `3600` | How long the gateway remembers which agent owns a task. |
 | `upstream.command` / `url` | - | Default upstream for `wrap` / `serve` / `proxy-http`. |
@@ -910,6 +912,7 @@ Every call produces one row in SQLite (WAL mode, so `report` can read while a pr
 | `arguments`, `result` | after redaction; `result` only with `log_results: true` |
 | `findings`, `redactions`, `injection_score` | what the scanner found (never the secret itself) |
 | `tenant_id`, `labels`, `approval_id` | from the call's `CallContext`; `approval_id` links the `pending_approval` row to its decision |
+| `prev_hash`, `row_hash` | the hash chain, with `audit.tamper_evident: true` (schema 4, 0.4.0) |
 
 Since 0.3.0 this is a public schema, versioned with `PRAGMA user_version` and migrated
 forward on open. Columns are only ever added.
@@ -925,6 +928,49 @@ Or query it from Python with `AuditLog(path).query(blocked_only=True, tenant_id=
 `.page(...)` and `.summary()`, or mount `create_audit_router` (see
 [Multi-tenant hosts](#multi-tenant-hosts)).
 
+### Tamper-evident hash chain
+
+Off by default. Turn it on and every new row is linked to the one before it:
+
+```yaml
+audit:
+  tamper_evident: true
+  signing_key_env: AUDIT_HMAC_KEY   # optional: HMAC-SHA256 instead of plain SHA-256
+```
+
+`row_hash` covers the previous row's `row_hash` plus the row's `ts`, `agent_id`, `tool`,
+`decision`, `reason`, `arguments` (as stored, after redaction), `tenant_id` and
+`approval_id`. The head of the chain is read and the row written in one
+`BEGIN IMMEDIATE` transaction, so the `sync` and `batched` writers, and several
+processes sharing the file, all extend one chain.
+
+```bash
+$ mcp-rbac-gateway verify-audit -c sentinel.yaml
+audit chain OK: 1,204 row(s) verified
+head: id 1204 hmac-sha256:9f2c…
+
+$ sqlite3 .sentinel/audit.db "UPDATE events SET decision='allowed' WHERE id=812"
+$ mcp-rbac-gateway verify-audit -c sentinel.yaml; echo $?
+audit chain BROKEN at row id 812 (1 problem(s) shown)
+  id 812: row_hash does not match the row: modified
+1
+```
+
+A modified row is reported at its own id, and a deleted row at the id of the row after
+it. `--json` prints the full `ChainVerificationResult`; from Python, call
+`AuditLog(path).verify_chain()`. Exit codes: `0` verified, `1` broken, `2` missing
+database, missing key, or no chained rows.
+
+What it does and does not prove:
+
+- With plain SHA-256, anyone who can write the file can also recompute every later hash.
+  Use `signing_key_env` and keep the key away from the machine that holds the database
+  if that matters to you.
+- Deleting the newest rows leaves a shorter chain that still verifies. Record
+  `head_hash` somewhere else (a log line, a ticket, a WORM bucket) to catch that.
+- Rows written before the chain was turned on have no hash and are reported as
+  `unchained_rows`. Turning the chain off again later makes new rows show up as breaks.
+
 ## CLI reference
 
 | Command | Purpose |
@@ -933,6 +979,7 @@ Or query it from Python with `AuditLog(path).query(blocked_only=True, tenant_id=
 | `mcp-rbac-gateway serve -c CFG --upstream-url URL [--port 8765]` | HTTP proxy (Streamable HTTP at `/mcp`, legacy SSE at `/sse`), with the approval API when it has a token |
 | `mcp-rbac-gateway proxy-http -c CFG --upstream-url URL [--dual-era]` | stateless Streamable HTTP proxy for MCP 2026-07-28; `--dual-era` also serves 2025-era clients on the same endpoint |
 | `mcp-rbac-gateway report [--db DB] [--since 24h] [--agent A] [--json] [--watch N]` | Rich dashboard |
+| `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]` | check the audit hash chain; exit code 1 and the bad row id if a row was modified or deleted |
 | `mcp-rbac-gateway validate -c CFG` | validate the config and print effective policies |
 | `mcp-rbac-gateway check-policy CFG [-t TOOL]… [-a AGENT]…` | each agent's inheritance chain and effective allow/deny/approval, plus a decision per `--tool` |
 | `mcp-rbac-gateway check TOOL 'JSON' -a AGENT` | dry-run one decision (exit code 1 if denied) |

@@ -36,6 +36,21 @@
 - New `Sentinel.check_result_async()`. `check_result()` stays sync and escalates through
   `run_sync`; the proxies and `Sentinel.call` use the async form.
 
+### Tamper-evident audit hash chain
+
+- New `audit.tamper_evident` (default `false`) and `audit.signing_key_env`. When on, each
+  row stores `prev_hash` and `row_hash`: SHA-256, or HMAC-SHA256 with the key from that
+  environment variable, over the previous hash and the row's `ts`, `agent_id`, `tool`,
+  `decision`, `reason`, `arguments`, `tenant_id` and `approval_id`. Works with the `sync`
+  and `batched` writers and with several processes sharing the file. A named key variable
+  that is not set stops the audit log from starting.
+- `AuditLog.verify_chain() -> ChainVerificationResult` and
+  `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]`. A modified
+  row is reported at its id, a deleted row at the next id; exit code 1 when broken.
+- Audit schema version 4: adds `prev_hash` and `row_hash`. Version 3 databases are
+  migrated on open; their existing rows are reported as `unchained_rows`.
+- `AuditEvent` gains read-only `prev_hash` and `row_hash` fields.
+
 ## 0.3.0 - unreleased
 
 Changes from an integration review by a production multi-tenant agent platform
