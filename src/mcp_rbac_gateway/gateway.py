@@ -35,7 +35,7 @@ from .hitl import (
     approver_from_config,
     store_from_config,
 )
-from .mcp import RequestMeta, TaskRegistry, param_header_map
+from .mcp import RequestMeta, TaskRegistry, TaskStore, param_header_map, task_store_from_config
 from .models import AuditDecision, CallVerdict, Finding, PolicyAction, ScanResult, ToolDenial
 from .policy import PolicyEngine
 from .scanner import Scanner
@@ -121,10 +121,12 @@ class Sentinel:
         approver: Approver | None = None,
         audit: AuditLog | Literal[False] | None = None,
         broker: ApprovalBroker | None = None,
+        task_store: TaskStore | None = None,
     ) -> None:
         self.config = config or SentinelConfig()
         self.policy = PolicyEngine(self.config)
         self.scanner = Scanner(self.config.scanner)
+        self._owns_broker = broker is None
         self.broker = broker or ApprovalBroker(
             store_from_config(self.config.hitl, self.config.audit.path)
         )
@@ -141,7 +143,11 @@ class Sentinel:
             self.audit = audit
         self.tool_annotations: dict[str, dict[str, Any]] = {}
         self.tool_param_headers: dict[str, dict[str, tuple[str, ...]]] = {}
-        self.tasks = TaskRegistry(default_ttl=self.config.tasks.ttl_seconds)
+        self._owns_task_store = task_store is None
+        self.tasks = TaskRegistry(
+            default_ttl=self.config.tasks.ttl_seconds,
+            store=task_store or task_store_from_config(self.config.tasks),
+        )
 
     @classmethod
     def from_yaml(cls, path: str | os.PathLike[str], **kwargs: Any) -> Sentinel:
@@ -911,3 +917,10 @@ class Sentinel:
     def close(self) -> None:
         if self.audit is not None:
             self.audit.close()
+        # Stores this Sentinel made from its config (not ones passed in) hold connections.
+        if self._owns_broker:
+            store_close = getattr(self.broker.store, "close", None)
+            if callable(store_close):
+                store_close()
+        if self._owns_task_store:
+            self.tasks.close()

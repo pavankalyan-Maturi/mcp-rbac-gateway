@@ -39,6 +39,8 @@ dependencies = [
 [project.optional-dependencies]
 server = ["fastapi>=0.110", "uvicorn>=0.29"]
 langgraph = ["langgraph>=0.2", "langchain-core>=0.3"]
+redis = ["redis>=5.0"]
+postgres = ["psycopg[binary,pool]>=3.1"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -47,6 +49,9 @@ dev = [
     "mypy>=1.10",
     "ruff>=0.5",
     "types-PyYAML",
+    "redis>=5.0",
+    "psycopg[binary,pool]>=3.1",
+    "fakeredis[lua]>=2.20",
 ]
 
 [project.scripts]

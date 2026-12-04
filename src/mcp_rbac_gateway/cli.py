@@ -718,6 +718,8 @@ scanner:
 hitl:
   mode: cli                          # cli | webhook | auto_approve | auto_deny
   timeout_seconds: 120
+  # store: postgres                 # memory | sqlite | redis | postgres (shared by replicas)
+  # store_url: ${SENTINEL_DATABASE_URL}
   tools: ["shell_exec"]
   rules:
     - tool: run_sql
@@ -733,6 +735,8 @@ audit:
 
 tasks:
   bind_to_agent: true                # only the creating agent may poll/cancel a task
+  # store: redis                    # share task ownership across replicas ([redis] extra)
+  # store_url: ${SENTINEL_REDIS_URL}
 
 upstream:
   command: ["python", "-m", "my_mcp_server"]

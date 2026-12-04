@@ -37,6 +37,8 @@ from .approvals import (
     ApprovalStatus,
     ApprovalStore,
     MemoryApprovalStore,
+    PostgresApprovalStore,
+    RedisApprovalStore,
     SqliteApprovalStore,
 )
 from .config import HitlConfig, WebhookConfig
@@ -447,9 +449,16 @@ def approver_from_config(config: HitlConfig, broker: ApprovalBroker | None = Non
 
 
 def store_from_config(config: HitlConfig, audit_path: str) -> ApprovalStore:
-    """``hitl.store``: ``memory`` (default) or ``sqlite`` (``store_path``, else the audit file)."""
+    """``hitl.store``: ``memory`` (default), ``sqlite`` (``store_path``, else the audit
+    file), ``redis`` or ``postgres`` (``store_url``)."""
     if config.store == "sqlite":
         return SqliteApprovalStore(config.store_path or audit_path)
+    if config.store == "redis":
+        assert config.store_url
+        return RedisApprovalStore(config.store_url)
+    if config.store == "postgres":
+        assert config.store_url
+        return PostgresApprovalStore(config.store_url)
     return MemoryApprovalStore()
 
 
