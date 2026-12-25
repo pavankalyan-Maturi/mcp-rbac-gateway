@@ -262,6 +262,7 @@ class Sentinel:
         arguments: Mapping[str, Any] | None = None,
         *,
         context: CallContext | None = None,
+        rate_context: CallContext | None = None,
         wait: bool = True,
     ) -> CallVerdict:
         """Run policy, input scanning and approval for one call.
@@ -282,10 +283,14 @@ class Sentinel:
         ``shadow_reason`` set, and :meth:`record` writes a ``shadow_blocked``
         row with that exact reason next to the call's own row. Approval rules
         still apply in shadow mode, and a human's decision is never shadowed.
+
+        ``rate_context`` (default: ``context``) is the context ``rate_limit`` is
+        counted under. Pass one without a ``session_id`` when the session id in
+        ``context`` was chosen by the caller, as the proxies do.
         """
         agent = self.agent_or_default(agent_id)
         ctx = context or current_call_context() or CallContext()
-        verdict = await self._check_call(agent, tool, arguments, ctx, wait)
+        verdict = await self._check_call(agent, tool, arguments, ctx, wait, rate_context or ctx)
         if not self._shadowed(verdict):
             return verdict
         return await self._shadow_call(verdict, arguments, ctx, wait)
@@ -342,6 +347,7 @@ class Sentinel:
         arguments: Mapping[str, Any] | None,
         ctx: CallContext,
         wait: bool,
+        rate_ctx: CallContext,
     ) -> CallVerdict:
         raw_args = dict(arguments or {})
 
@@ -381,9 +387,13 @@ class Sentinel:
                 findings=findings,
             )
 
-        limit_ctx = ctx
         hit = self.limiter.check(
-            agent, tool, raw_args, tenant_id=limit_ctx.tenant_id, session_id=limit_ctx.session_id
+            agent,
+            tool,
+            raw_args,
+            tenant_id=ctx.tenant_id,
+            session_id=ctx.session_id,
+            rate_session_id=rate_ctx.session_id,
         )
         if hit is not None:
             return CallVerdict(

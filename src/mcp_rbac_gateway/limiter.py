@@ -14,6 +14,9 @@ so that one tenant can never use up another's budget:
   the streak longer than ``max_consecutive_identical_calls`` is refused; any
   different call starts a new streak.
 
+The proxies pass no session for rate windows unless a ``context_resolver`` set
+one, because an MCP client can open a new session whenever it likes.
+
 A refused call consumes nothing, so an agent that backs off gets its budget
 back on schedule. A call is counted when it passes this check, which runs
 after the policy and input-injection checks and before approval.
@@ -37,6 +40,8 @@ from .models import AuditDecision
 from .policy import PolicyEngine
 
 __all__ = ["CallLimiter", "LimitHit", "canonical_arguments"]
+
+_SAME: Any = object()  # default of rate_session_id: use session_id
 
 _RateKey = tuple[str | None, str | None, str, str]
 _StreakKey = tuple[str | None, str, str]
@@ -100,9 +105,14 @@ class CallLimiter:
         *,
         tenant_id: str | None = None,
         session_id: str | None = None,
+        rate_session_id: str | None = _SAME,
         consume: bool = True,
     ) -> LimitHit | None:
         """Admit (and count) the call, or say why it is refused.
+
+        ``rate_session_id`` (default: ``session_id``) is the session rate windows
+        are counted under. Pass None when the caller chose the session id itself:
+        otherwise a new id would be a new budget.
 
         With ``consume=False`` nothing is counted: the answer is what a real
         call would get right now.
@@ -114,7 +124,12 @@ class CallLimiter:
         streak_key: _StreakKey = (
             (tenant_id, "session", session_id) if session_id else (tenant_id, "agent", agent_id)
         )
-        rate_key: _RateKey = (tenant_id, session_id, agent_id, tool)
+        rate_key: _RateKey = (
+            tenant_id,
+            session_id if rate_session_id is _SAME else rate_session_id,
+            agent_id,
+            tool,
+        )
         with self._lock:
             now = self.clock()
             count = 1

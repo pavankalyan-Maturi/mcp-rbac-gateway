@@ -633,6 +633,11 @@ last window, and the refusal says how long until the oldest one expires. Calls a
 per **(tenant, session, agent, tool)**, so two tenants, two conversations or two tools never
 share a budget. A refused call is not counted.
 
+Behind a proxy (`wrap`, `serve`, `proxy-http`) the session is left out, because an MCP client
+can open a new one whenever it likes: all sessions of an agent share its budget. To give each
+conversation its own, set `session_id` in a [`context_resolver`](#python-api--decorator) from
+something the client can't choose, such as a signed claim.
+
 **`max_consecutive_identical_calls`** compares each call with the previous one in the same
 session (or, when the call has no session id, the same agent): same tool name and the same
 arguments as canonical JSON (key order does not matter). With `3`, three identical calls in
@@ -710,7 +715,8 @@ independent probabilities (`1 − ∏(1 − wᵢ)`) into a score from 0 to 1:
 | `bidi_override` | 0.4 | right-to-left override characters |
 
 With `action: block` (the default) and a score at or above `threshold` (default 0.7), the
-result is **withheld**. The agent gets an `isError` result that explains why, and the
+result is **withheld**. Text is also scored with invisible characters removed and full-width
+forms folded, so splitting a word does not hide it. The agent gets an `isError` result that explains why, and the
 audit row records `blocked_injection`. With `action: warn`, the result goes through and
 the score is logged.
 
@@ -1325,6 +1331,13 @@ In `wrap`, stdout carries the MCP protocol, so all logs and prompts go to stderr
 `./sentinel.yaml` when it exists); `--db` and `--key-env` override them. Run it from cron or
 CI and alert on a non-zero exit, and keep the printed `head:` line somewhere the gateway
 host can't write.
+
+## Upgrading from 0.4.0
+
+0.4.1 fixes security problems in the proxies and the scanner, so upgrade soon. The config and
+the audit schema do not change. One thing to check: behind a proxy, `rate_limit` is now counted
+per agent and no longer per client session. If many clients share one agent name, raise its
+limit. The [changelog](CHANGELOG.md) lists every change.
 
 ## Upgrading from 0.3
 

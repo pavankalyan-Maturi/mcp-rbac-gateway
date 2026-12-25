@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.1 - 2026-12-25
+
+Security fixes for the proxies and the scanner. Upgrading is recommended for everyone. There
+are no new settings and no audit schema change.
+
+### Scanner
+
+- Prompt-injection scoring also reads each string with invisible characters removed and
+  full-width and other compatibility forms folded, and it reads object keys. Look-alike
+  letters from other alphabets are not folded.
+- Invisible characters are stripped from results before redaction, not after it, so a secret
+  they split is redacted.
+
+### Proxies
+
+- stdio: a line from the client that is not valid JSON is answered with a parse error
+  (`-32700`) and no longer forwarded. Messages are written to the server as ASCII JSON.
+- A request sent without an `id` (any method outside `notifications/`) and a nested batch are
+  refused with `-32600`, in shadow mode too. A refused request is audited as `blocked_policy`.
+- JSON-RPC error messages from the server are redacted and scanned like tool results.
+- A reply that matches no request the proxy saw, for example one delivered on the `GET`
+  stream, is filtered, redacted and scanned. If it is withheld, it is audited as
+  `unmatched response`. A reply that carries both `result` and `error` keeps only the error.
+- `Content-Type` is compared without regard to case, and SSE lines may end in a lone CR.
+- `upstream.headers` (and `headers=`) replace a client header of the same name in any case.
+  Before, both were sent.
+- Legacy SSE: `POST /messages` checks the caller's token, `agent_resolver` and
+  `context_resolver` again. It answers `401`, or `403` when the agent or tenant is not the one
+  that opened the session. Batches are checked item by item.
+
+### Rate limits
+
+- The proxies no longer count `rate_limit` per client session, because a client can open a new
+  session at any time. Calls are counted per tenant, agent and tool, and per session only when
+  a `context_resolver` sets `session_id`. **Sessions that share an agent now share its budget**,
+  so raise the limit if many clients use one agent name. Loop detection is still per session.
+- `Sentinel.check_call(rate_context=...)` and `CallLimiter.check(rate_session_id=...)` let a
+  host do the same. Calls through `@guard` and `Sentinel.call` are counted as before.
+
 ## 0.4.0 - 2026-12-05
 
 ### Policy shadow mode
