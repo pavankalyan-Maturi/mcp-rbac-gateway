@@ -26,6 +26,7 @@ import asyncio
 import inspect
 import math
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -237,6 +238,20 @@ INJECTION_HEURISTICS: list[InjectionHeuristic] = [
 
 _INVISIBLE = re.compile(r"[\U000E0000-\U000E007F​-‍⁠-⁤﻿]")
 
+# Characters that are drawn as nothing, so they can split a word without changing how it
+# reads: format characters (Unicode category Cf), fillers and variation selectors.
+_UNSEEN = re.compile(
+    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+    r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+
+
+def _readable(text: str, filler: str = "") -> str:
+    """``text`` as a model reads it: unseen characters replaced, full-width forms etc. folded."""
+    return unicodedata.normalize("NFKC", _UNSEEN.sub(filler, text))
+
+
 # Finding.detector values written by classifier escalation.
 CLASSIFIER_DETECTOR = "classifier"
 CLASSIFIER_ERROR_DETECTOR = "classifier_error"
@@ -365,18 +380,31 @@ class Scanner:
     # ------------------------------------------------------- prompt injection
 
     def injection_findings(self, payload: Any) -> tuple[float, list[Finding]]:
-        """Score ``payload`` for prompt-injection. Returns ``(score, findings)``."""
+        """Score ``payload`` for prompt-injection. Returns ``(score, findings)``.
+
+        Each string, object keys included, is scored as sent and as it reads
+        once invisible characters are removed and look-alike forms are folded.
+        """
         cfg = self.config.prompt_injection
         if not (self.config.enabled and cfg.enabled):
             return 0.0, []
         findings: list[Finding] = []
         hit_weights: dict[str, float] = {}
-        for path, text in _iter_strings(payload, "$"):
+        for path, text in _iter_strings(payload, "$", keys=True):
+            views = [text]
+            if not text.isascii():
+                views += [v for v in (_readable(text), _readable(text, " ")) if v != text]
             for h in self._heuristics:
-                match = h.regex.search(text)
-                if not match:
+                for view in views:
+                    match = h.regex.search(view)
+                    if match:
+                        break
+                else:
                     continue
-                excerpt = _excerpt(text, match.start(), match.end())
+                excerpt = _excerpt(view, match.start(), match.end())
+                if len(views) > 1:
+                    # Folding can make a secret readable that redaction did not see.
+                    excerpt = self._safe_excerpt(excerpt)
                 findings.append(
                     Finding(
                         kind="injection",
@@ -391,6 +419,12 @@ class Scanner:
         for w in hit_weights.values():
             remaining *= 1.0 - w
         return round(1.0 - remaining, 4), findings
+
+    def _safe_excerpt(self, excerpt: str) -> str:
+        redacted, hits = self.redact_text(
+            _readable(excerpt).replace("\N{REPLACEMENT CHARACTER}", "")
+        )
+        return redacted if hits else excerpt
 
     def is_injection(self, score: float) -> bool:
         return score >= self.config.prompt_injection.threshold
@@ -420,7 +454,7 @@ class Scanner:
             return result
         assert self.classifier is not None
         cfg = self.config.prompt_injection
-        text = "\n".join(t for _, t in _iter_strings(result.payload, "$"))
+        text = "\n".join(t for _, t in _iter_strings(result.payload, "$", keys="prose"))
         heuristic = result.injection_score
         try:
             pending = self.classifier.classify(text)
@@ -471,11 +505,15 @@ class Scanner:
         return result
 
     def scan_output(self, payload: Any) -> ScanResult:
-        # Score before stripping invisible characters so that Unicode-tag
-        # smuggling is still detected, but after redaction so excerpts never
-        # contain secrets.
-        result = self.redact(payload, direction="output", strip=False)
-        score, inj = self.injection_findings(result.payload)
+        # Score the text before invisible characters are stripped, so that
+        # Unicode-tag smuggling is still detected, but redacted, so excerpts
+        # do not contain secrets.
+        scored = self.redact(payload, direction="output", strip=False)
+        score, inj = self.injection_findings(scored.payload)
+        # What is delivered is stripped first and then redacted: stripping last
+        # would put a secret split by invisible characters back together.
+        hidden = any(_INVISIBLE.search(text) for _, text in _iter_strings(payload, "$"))
+        result = self.redact(payload, direction="output") if hidden else scored
         result.findings.extend(inj)
         result.injection_score = score
         if self.config.enabled and self.config.strip_invisible:
@@ -493,15 +531,20 @@ def _strip_invisible(value: Any) -> Any:
     return value
 
 
-def _iter_strings(value: Any, path: str) -> Iterable[tuple[str, str]]:
+def _iter_strings(
+    value: Any, path: str, *, keys: bool | Literal["prose"] = False
+) -> Iterable[tuple[str, str]]:
+    """Every string in ``value``. ``keys`` adds object keys: all, or only those with spaces."""
     if isinstance(value, str):
         yield path, value
     elif isinstance(value, dict):
         for k, v in value.items():
-            yield from _iter_strings(v, f"{path}.{k}")
+            if isinstance(k, str) and keys and (keys is True or any(c.isspace() for c in k)):
+                yield f"{path}.{k}", k
+            yield from _iter_strings(v, f"{path}.{k}", keys=keys)
     elif isinstance(value, (list, tuple)):
         for i, v in enumerate(value):
-            yield from _iter_strings(v, f"{path}[{i}]")
+            yield from _iter_strings(v, f"{path}[{i}]", keys=keys)
 
 
 def _excerpt(text: str, start: int, end: int, context: int = 30) -> str:

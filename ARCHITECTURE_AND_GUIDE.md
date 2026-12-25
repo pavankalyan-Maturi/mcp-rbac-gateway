@@ -3,7 +3,7 @@
 This guide explains how `mcp-rbac-gateway` is built and why. It is written for two readers:
 a developer who is new to the codebase, and an engineer reviewing its design.
 
-**Covers:** version 0.4.0: the 0.3.0 design plus the pluggable injection classifier, per-agent
+**Covers:** version 0.4.1, a security patch of 0.4.0: the 0.3.0 design plus the pluggable injection classifier, per-agent
 rate limits and loop detection, policy shadow mode, the tamper-evident audit hash chain, and
 Redis and Postgres stores for approvals and tasks. Section 6 lists what changed since 0.3.0. The package installs as
 `mcp-rbac-gateway`, the Python import is `mcp_rbac_gateway`, and the CLI is
@@ -360,6 +360,10 @@ knows nothing about transports. It looks at client messages and at server messag
   A tool annotated `destructiveHint: true` can then require approval.
 - `tools/call` responses are redacted and scanned for injection.
 - `resources/read` and `prompts/get` responses are redacted.
+- JSON-RPC errors, and replies that match no request the proxy saw, are redacted and scanned
+  like tool results.
+- A request without an `id`, a nested batch or (over stdio) a line that is not JSON is refused.
+  A lenient server might run it, and the policy would never have seen it.
 - Any other method is checked against the `methods` rules and then forwarded untouched,
   together with notifications and server-initiated requests.
 
@@ -531,7 +535,9 @@ proxy and `Sentinel.call` use it); `check_result()` is the blocking form, throug
 `run_sync`. `check_call()` escalates arguments only when `scan_inputs_for_injection` is on
 and the call passed policy.
 
-Invisible zero-width and tag characters are stripped from results (`strip_invisible`).
+Invisible zero-width and tag characters are stripped from results (`strip_invisible`) before
+redaction. Injection scoring reads every string, object keys included, both as sent and with
+invisible characters removed and compatibility forms folded (NFKC).
 Scanning arguments for injection is opt-in (`scan_inputs_for_injection`), because
 legitimate inputs such as "summarize this email" often quote attacker text.
 
@@ -1053,7 +1059,7 @@ Python 3.13:
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Tests | `pytest -v` | **385 passed**, 0 failed, 26 skipped, about 31 s |
+| Tests | `pytest -v` | **385 passed**, 0 failed, 26 skipped, about 31 s (0.4.1: 419 passed, 27 skipped) |
 | Lint and format | `ruff check src tests examples benchmarks` and `ruff format --check` | clean |
 | Types | `mypy src` with `strict = true` | no issues in 16 source files |
 | CI | GitHub Actions | the same suite on Python 3.10, 3.11, 3.12 and 3.13, plus a job that runs the store tests against Redis 7 and Postgres 16 |
@@ -1080,6 +1086,7 @@ CI.
 | **Audit trail and APIs** | `test_audit.py` (4), `test_audit_api.py` (10), `test_batched_audit.py` (5), `test_audit_chain.py` (23) | Recording, truncation, summary, concurrent WAL reads, filters by tenant, session and request, keyset pagination that stays stable during writes, a forced tenant scope that ignores a conflicting parameter, host auth on both routers, migration of 0.2.0 and 0.3.0 databases, refusal of a newer schema, that the batched writer flushes on read and close and never drops rows, and that the hash chain stays one chain across writers, threads and processes, catches each edited column and each deleted row at the exact id, rejects the wrong or missing HMAC key, and `verify-audit` exit codes. |
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |
 | **HTTP and stateless proxy integration** | `test_http_proxy.py` (10), `test_stateless_http.py` (25), `test_proxy_hooks.py` (7) | JSON and SSE modes, legacy SSE, batches, token auth, every routing-header check (missing, mismatched, base64, a smuggled tool name), `_meta` audited, task binding and poisoned task results, skill filtering and scanning, `Mcp-Param-*` headers following redaction, context and agent resolvers, fail-closed approval mounting, and dual-era dispatch. |
+| **Strict message handling** | `test_strict_proxy.py` (39) | Disguised text, malformed and ambiguous messages, unmatched replies, errors, SSE line endings, header replacement and caller checks: nothing reaches the server or the agent unchecked. |
 | **CLI and examples** | `test_cli.py` (12), `test_examples.py` (5), `test_naming.py` (2) | `validate`, `check`, `report` (table and JSON), `init`, the LangGraph, FastAPI and multi-tenant examples end to end, and that no `mcp_sentinel` module ships. |
 | **Distributed stores** | `test_distributed_stores.py` (60, of which 26 need real servers) | Redis and Postgres approval stores (on `fakeredis`, which runs the real Lua scripts, and on a SQLite-backed psycopg pool fake): first-writer-wins `resolve()` from 8 racing threads on 4 replicas, expiry, `wait_for_change` waking on another replica's decision and only for the matching id, a broker woken with a 30 s poll interval, both for a registered request and for one submitted by a waiting call, NOTIFY sent only by the winner and only on commit, and task ownership across two replicas sharing a `RedisTaskStore` for `tasks/get`, `update` and `cancel`. Set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` to run the same tests against real servers. |
 | **Static typing** | `mypy src` (strict) | No implicit `Any`, every function typed, overloads for `on_block` return types. Not part of the pytest count. |
@@ -1192,7 +1199,9 @@ or an `agent_resolver` that verifies a signed claim, never a bare header.
 
 **Q6. How do the rate limits work, and why are they not shared between replicas?**
 
-Each tool has a sliding log of admission times per `(tenant, session, agent, tool)`. A
+Each tool has a sliding log of admission times per `(tenant, session, agent, tool)`. The
+proxies leave the session out unless a `context_resolver` sets it, since a client could reset
+its budget by opening a new one. A
 call is refused when the log already holds `calls` entries inside the window, and the
 refusal carries `retry_after_seconds`, the time until the oldest entry leaves. A sliding
 log is exact, unlike a fixed window that lets through twice the limit across a boundary,

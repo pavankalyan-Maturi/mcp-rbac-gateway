@@ -10,6 +10,10 @@ The proxy speaks JSON-RPC 2.0 and only interprets the messages it needs to:
   upstream server never sees the call.
 * ``tools/call`` responses are redacted and scanned for prompt injection.
 * ``resources/read`` and ``prompts/get`` responses are redacted.
+* JSON-RPC errors, and replies that match no request the proxy saw, are redacted
+  and scanned like tool results.
+* Requests sent without an ``id`` and nested batches are refused: neither is valid
+  MCP, and a server that ran them anyway would run them unchecked.
 
 Everything else (initialize, notifications, pings, server-initiated requests
 such as sampling) is passed through untouched.
@@ -68,6 +72,8 @@ __all__ = [
 logger = logging.getLogger("mcp_rbac_gateway.proxy")
 
 BLOCK_PREFIX = "[mcp-rbac-gateway]"
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
 OnBlock = Literal["raise", "return", "result"]
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -80,6 +86,8 @@ ContextResolver = Callable[[Mapping[str, str], Any], "CallContext | Awaitable[Ca
 
 
 def _key(msg_id: Any) -> str:
+    if isinstance(msg_id, float) and msg_id.is_integer():
+        msg_id = int(msg_id)  # 1.0 and 1 are the same id to a JavaScript client
     return json.dumps(msg_id, sort_keys=True)
 
 
@@ -130,6 +138,7 @@ class MessageInterceptor:
     _lists: set[str] = field(default_factory=set)
     _skill_lists: set[str] = field(default_factory=set)
     _redact_only: set[str] = field(default_factory=set)
+    _forwarded: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         if self.tasks is None:
@@ -142,9 +151,15 @@ class MessageInterceptor:
     # ---------------------------------------------------------- client side
 
     async def on_client_message(self, msg: Any) -> Intercepted:
-        if not isinstance(msg, dict) or "method" not in msg or "id" not in msg:
-            return Intercepted(forward=msg)  # notifications, responses, junk
+        if not isinstance(msg, dict):
+            return Intercepted(respond=_error(None, INVALID_REQUEST, "Invalid Request"))
+        if "method" not in msg:
+            return Intercepted(forward=msg)  # a response to a server-initiated request
         method = str(msg.get("method"))
+        if "id" not in msg:
+            if method.startswith("notifications/"):
+                return Intercepted(forward=msg)
+            return await self._refuse_without_id(msg, method)
         raw_params = msg.get("params")
         params: JSON = raw_params if isinstance(raw_params, dict) else {}
         meta = RequestMeta.from_params(params)
@@ -178,7 +193,28 @@ class MessageInterceptor:
             self._skill_lists.add(key)
         elif method in ("resources/read", "prompts/get"):
             self._redact_only.add(key)
+        else:
+            self._forwarded.add(key)
         return Intercepted(forward=msg)
+
+    async def _refuse_without_id(self, msg: JSON, method: str) -> Intercepted:
+        """A request sent as a notification. Never forwarded, in shadow mode either."""
+        params = msg.get("params")
+        params = params if isinstance(params, dict) else {}
+        arguments = params.get("arguments")
+        scan = self.sentinel.scanner.scan_input(arguments if isinstance(arguments, dict) else {})
+        verdict = CallVerdict(
+            agent_id=self.agent,
+            tool=str(params.get("name", "")) if method == "tools/call" else method,
+            method=method,
+            decision=AuditDecision.BLOCKED_POLICY,
+            reason=f"{method} was sent without an id",
+            arguments=scan.payload,
+            findings=scan.findings,
+        )
+        await self._record(verdict, time.perf_counter(), None, RequestMeta.from_params(params))
+        text = f"{BLOCK_PREFIX} Invalid Request: {method} needs an id"
+        return Intercepted(respond=_error(None, INVALID_REQUEST, text))
 
     async def _on_tool_call(self, msg: JSON, params: JSON, meta: RequestMeta) -> Intercepted:
         tool = str(params.get("name", ""))
@@ -193,7 +229,14 @@ class MessageInterceptor:
                 traceparent=meta.traceparent,
             )
         )
-        verdict = await self.sentinel.check_call(self.agent, tool, arguments, context=context)
+        verdict = await self.sentinel.check_call(
+            self.agent,
+            tool,
+            arguments,
+            context=context,
+            # Not session_id: the client picks it, so it must not buy a new budget.
+            rate_context=self.context or CallContext(),
+        )
         if not verdict.allowed:
             await self._record(verdict, started, msg["id"], meta)
             logger.info("blocked %s for %s: %s", tool, verdict.agent_id, verdict.reason)
@@ -295,13 +338,27 @@ class MessageInterceptor:
     async def on_server_message(self, msg: Any) -> Any:
         if not isinstance(msg, dict):
             return msg
+        if "result" in msg or "error" in msg:
+            return await self._on_response(msg)
         if "method" in msg:
             if msg.get("method") == "notifications/tasks" and isinstance(msg.get("params"), dict):
                 return {**msg, "params": (await self._filter_task(msg["params"]))[0]}
-            return msg  # other notifications and server->client requests
-        if "id" not in msg:
+        return msg  # other notifications and server->client requests
+
+    async def _on_response(self, msg: JSON) -> JSON:
+        # Exactly one of result and error, and no method: a client that is less strict
+        # than the proxy must not find something in the message the proxy did not check.
+        failed = msg.get("error") is not None
+        drop = {"method", "params", "result" if failed else "error"}
+        msg = {k: v for k, v in msg.items() if k not in drop}
+        key = _key(msg.get("id"))
+        if failed:
+            for known in (self._lists, self._skill_lists, self._redact_only, self._forwarded):
+                known.discard(key)
+            return await self._finish_error(msg, self._calls.pop(key, None))
+        if key in self._forwarded:
+            self._forwarded.discard(key)
             return msg
-        key = _key(msg["id"])
         if key in self._lists:
             self._lists.discard(key)
             return self._filter_tool_list(msg)
@@ -316,12 +373,73 @@ class MessageInterceptor:
             return msg
         pending = self._calls.pop(key, None)
         if pending is None:
-            return msg
+            return await self._finish_unmatched(msg)
         if pending.kind == "task":
             return await self._finish_task_request(msg, pending)
         if pending.kind == "skill_content":
             return await self._finish_skill_read(msg, pending)
         return await self._finish_call(msg, pending)
+
+    def _unmatched_verdict(self) -> CallVerdict:
+        return CallVerdict(
+            agent_id=self.agent,
+            tool="unmatched response",
+            method="response",
+            arguments={},
+            decision=AuditDecision.ALLOWED,
+            reason="response to no request this gateway saw",
+        )
+
+    async def _finish_error(self, msg: JSON, pending: _PendingCall | None) -> JSON:
+        """Redact and scan a JSON-RPC error; audit it if it answers a call or was withheld."""
+        agent = pending.verdict.agent_id if pending else self.agent
+        check = await self.sentinel.check_result_async(msg["error"], agent_id=agent)
+        error = check.payload
+        if check.blocked:
+            code = error.get("code") if isinstance(error, dict) else None
+            text = f"{BLOCK_PREFIX} Error message withheld: {check.reason}"
+            error = {"code": code if isinstance(code, int) else -32603, "message": text}
+        msg = {**msg, "error": error}
+        if (
+            check.blocked
+            or check.shadow_reason is not None
+            or (pending is not None and pending.kind != "skill_content")
+        ):
+            shown = error if isinstance(error, dict) else {"message": error}
+            await self._record(
+                pending.verdict if pending else self._unmatched_verdict(),
+                pending.started if pending else time.perf_counter(),
+                msg.get("id"),
+                pending.meta if pending else RequestMeta(),
+                decision=AuditDecision.BLOCKED_INJECTION if check.blocked else AuditDecision.ERROR,
+                reason=check.reason
+                if check.blocked
+                else f"upstream error {shown.get('code')}: {shown.get('message')}",
+                result_check=check,
+                is_error=True,
+            )
+        return msg
+
+    async def _finish_unmatched(self, msg: JSON) -> JSON:
+        """A reply to no known request, e.g. one redelivered on a new stream."""
+        msg = self._filter_skill_list(self._filter_tool_list(msg))
+        check = await self.sentinel.check_result_async(msg.get("result"), agent_id=self.agent)
+        if check.blocked or check.shadow_reason is not None:
+            await self._record(
+                self._unmatched_verdict(),
+                time.perf_counter(),
+                msg.get("id"),
+                RequestMeta(),
+                decision=AuditDecision.BLOCKED_INJECTION if check.blocked else None,
+                reason=check.reason,
+                result_check=check,
+            )
+        if check.blocked:
+            text = f"{BLOCK_PREFIX} Output withheld: {check.reason}"
+            result = msg.get("result")
+            modern = isinstance(result, dict) and "resultType" in result
+            return {**msg, "result": tool_error_result(text, modern=modern)}
+        return {**msg, "result": check.payload}
 
     def _filter_tool_list(self, msg: JSON) -> JSON:
         result = msg.get("result")
@@ -364,18 +482,6 @@ class MessageInterceptor:
 
     async def _finish_call(self, msg: JSON, pending: _PendingCall) -> JSON:
         verdict = pending.verdict
-        if "error" in msg:
-            err = msg.get("error") or {}
-            await self._record(
-                verdict,
-                pending.started,
-                msg["id"],
-                pending.meta,
-                decision=AuditDecision.ERROR,
-                reason=f"upstream error {err.get('code')}: {err.get('message')}",
-                is_error=True,
-            )
-            return msg
         result = msg.get("result")
         if isinstance(result, dict) and result.get("resultType") == "task":
             return await self._task_created(msg, result, pending)
@@ -436,19 +542,7 @@ class MessageInterceptor:
         verdict = pending.verdict
         method = verdict.method
         result = msg.get("result")
-        if "error" in msg or not isinstance(result, dict):
-            err = msg.get("error") or {}
-            await self._record(
-                verdict,
-                pending.started,
-                msg["id"],
-                pending.meta,
-                decision=AuditDecision.ERROR,
-                reason=f"upstream error {err.get('code')}: {err.get('message')}",
-                is_error=True,
-            )
-            return msg
-        if method == "tasks/result":
+        if method == "tasks/result" or not isinstance(result, dict):
             # The original tool's result, delivered late: same checks as a tool result.
             return await self._finish_call(msg, pending)
         if method != "tasks/get":
@@ -492,8 +586,6 @@ class MessageInterceptor:
 
     async def _finish_skill_read(self, msg: JSON, pending: _PendingCall) -> JSON:
         verdict = pending.verdict
-        if "error" in msg:
-            return msg
         check = await self.sentinel.check_result_async(msg.get("result"), agent_id=verdict.agent_id)
         if check.blocked:
             await self._record(
@@ -571,9 +663,8 @@ class StdioProxy:
                 await write(data)
 
         async def to_upstream(msg: Any) -> None:
-            upstream_in.write(
-                (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-            )
+            # ASCII only: no line separator a server might split on survives unescaped.
+            upstream_in.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
             await upstream_in.drain()
 
         async def handle_client(msg: Any) -> None:
@@ -599,9 +690,10 @@ class StdioProxy:
                     continue
                 try:
                     msg = json.loads(line)
-                except json.JSONDecodeError:
-                    upstream_in.write(line)  # not ours to judge
-                    await upstream_in.drain()
+                except (ValueError, RecursionError):
+                    # Never forwarded: the server may read it differently than we do.
+                    logger.warning("refusing a line from the client that is not JSON")
+                    await to_client(_error(None, PARSE_ERROR, "Parse error"))
                     continue
                 is_call = isinstance(msg, dict) and msg.get("method") == "tools/call"
                 if is_call:
@@ -624,7 +716,7 @@ class StdioProxy:
                     continue
                 try:
                     msg = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     logger.warning("dropping non-JSON line from upstream stdout")
                     continue
                 if isinstance(msg, list):
@@ -703,7 +795,9 @@ _HOP_BY_HOP = {
 def _parse_sse(buffer: str) -> tuple[list[tuple[str, str]], str]:
     """Split complete SSE events off ``buffer``. Returns ``([(event, data)], rest)``."""
     events: list[tuple[str, str]] = []
-    buffer = buffer.replace("\r\n", "\n")
+    # A lone CR also ends a line. One at the very end may be half of a CRLF: keep it.
+    held = "\r" if buffer.endswith("\r") and not buffer.endswith(("\r\r", "\n\r")) else ""
+    buffer = buffer[: len(buffer) - len(held)].replace("\r\n", "\n").replace("\r", "\n")
     while "\n\n" in buffer:
         raw, buffer = buffer.split("\n\n", 1)
         event, data_lines = "message", []
@@ -718,7 +812,7 @@ def _parse_sse(buffer: str) -> tuple[list[tuple[str, str]], str]:
                 data_lines.append(value)
         if data_lines or event != "message":
             events.append((event, "\n".join(data_lines)))
-    return events, buffer
+    return events, buffer + held
 
 
 def _sse(event: str, data: str) -> bytes:
@@ -866,7 +960,10 @@ class HttpProxy:
         return httpx.AsyncClient(timeout=self.timeout, transport=self._transport)
 
     def _forward_headers(self, incoming: Mapping[str, str]) -> dict[str, str]:
-        out = {k: v for k, v in incoming.items() if k.lower() not in _HOP_BY_HOP}
+        # A configured header replaces the client's, whatever its case: sending both
+        # would hand the client's credentials to the upstream.
+        skip = _HOP_BY_HOP | {k.lower() for k in self.headers}
+        out = {k: v for k, v in incoming.items() if k.lower() not in skip}
         out.update(self.headers)
         return out
 
@@ -900,7 +997,7 @@ class HttpProxy:
             body = await request.body()
             try:
                 payload = json.loads(body)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return JSONResponse(
                     {
                         "jsonrpc": "2.0",
@@ -933,7 +1030,9 @@ class HttpProxy:
 
             if not forward:
                 # Every request was answered by the gateway itself.
-                return JSONResponse(local if isinstance(payload, list) else local[0])
+                if isinstance(payload, list):
+                    return JSONResponse(local)
+                return JSONResponse(local[0], status_code=_status(local[0]))
 
             upstream_body = forward if isinstance(payload, list) else forward[0]
             client = proxy._client()
@@ -952,7 +1051,7 @@ class HttpProxy:
                 for k, v in upstream.headers.items()
                 if k.lower() in {"mcp-session-id", "mcp-protocol-version"}
             }
-            ctype = upstream.headers.get("content-type", "")
+            ctype = upstream.headers.get("content-type", "").lower()
 
             if ctype.startswith("text/event-stream"):
 
@@ -1016,7 +1115,7 @@ class HttpProxy:
                 "GET", proxy.upstream_url, headers=proxy._forward_headers(request.headers)
             )
             upstream = await client.send(req, stream=True)
-            if not upstream.headers.get("content-type", "").startswith("text/event-stream"):
+            if not upstream.headers.get("content-type", "").lower().startswith("text/event-stream"):
                 raw = await upstream.aread()
                 await upstream.aclose()
                 await client.aclose()
@@ -1109,15 +1208,37 @@ class HttpProxy:
             session = proxy._sse_sessions.get(session_id)
             if session is None or session.upstream_endpoint is None:
                 return JSONResponse({"error": "unknown session"}, status_code=404)
-            msg = json.loads(await request.body())
-            outcome = await session.interceptor.on_client_message(msg)
-            if outcome.respond is not None and session.push is not None:
-                session.push(outcome.respond)
-            if outcome.forward is not None:
+            try:
+                payload = json.loads(await request.body())
+            except (ValueError, RecursionError):
+                return JSONResponse(_error(None, PARSE_ERROR, "Parse error"), status_code=400)
+            # Knowing the session id is not proof of identity: check the caller again.
+            try:
+                agent = await proxy.resolve_agent(request.headers)
+                context = await proxy.resolve_context(request.headers, payload)
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=401)
+            opened = session.interceptor
+            verified = proxy._auth_required or proxy.agent_resolver is not None
+            tenant = opened.context.tenant_id if opened.context else None
+            if (verified and agent != opened.agent_id) or (
+                tenant is not None and (context is None or context.tenant_id != tenant)
+            ):
+                return JSONResponse(
+                    {"error": "this session was opened by another caller"}, status_code=403
+                )
+            forward: list[Any] = []
+            for item in payload if isinstance(payload, list) else [payload]:
+                outcome = await opened.on_client_message(item)
+                if outcome.respond is not None and session.push is not None:
+                    session.push(outcome.respond)
+                if outcome.forward is not None:
+                    forward.append(outcome.forward)
+            if forward:
                 async with proxy._client() as client:
                     upstream = await client.post(
                         session.upstream_endpoint,
-                        json=outcome.forward,
+                        json=forward if isinstance(payload, list) else forward[0],
                         headers=proxy._forward_headers(
                             {
                                 k: v
@@ -1272,8 +1393,8 @@ class StatelessHttpProxy(HttpProxy):
                 return JSONResponse({"error": str(exc)}, status_code=401)
             try:
                 msg = json.loads(await request.body())
-            except json.JSONDecodeError:
-                return bad_request(_error(None, -32700, "Parse error"))
+            except (ValueError, RecursionError):
+                return bad_request(_error(None, PARSE_ERROR, "Parse error"))
             if isinstance(msg, list):
                 return bad_request(
                     _error(None, -32600, "Invalid Request: send one JSON-RPC message per POST")
@@ -1304,7 +1425,7 @@ class StatelessHttpProxy(HttpProxy):
                 logger.exception("error while checking client message")
                 return JSONResponse(_internal_error(msg.get("id"), exc))
             if outcome.respond is not None:
-                return JSONResponse(outcome.respond)
+                return JSONResponse(outcome.respond, status_code=_status(outcome.respond))
             forwarded = cast(JSON, outcome.forward)
 
             import httpx
@@ -1321,7 +1442,7 @@ class StatelessHttpProxy(HttpProxy):
                 headers=proxy._stateless_headers(request.headers, msg, forwarded),
             )
             upstream = await client.send(upstream_req, stream=True)
-            ctype = upstream.headers.get("content-type", "")
+            ctype = upstream.headers.get("content-type", "").lower()
             passthrough = {
                 k: v for k, v in upstream.headers.items() if k.lower() in {"x-accel-buffering"}
             }
@@ -1416,6 +1537,11 @@ def _error_data(msg_id: Any, code: int, message: str, data: Any) -> JSON:
     return body
 
 
+def _status(reply: JSON) -> int:
+    """HTTP status for a reply the gateway wrote: 400 when the message had no usable id."""
+    return 400 if reply.get("id") is None and "error" in reply else 200
+
+
 def _mismatch(msg_id: Any, header: str, header_value: Any, body_value: Any) -> JSON:
     return _error(
         msg_id,
@@ -1454,6 +1580,9 @@ async def _filter_sse(upstream: Any, interceptor: MessageInterceptor) -> AsyncIt
         events, buffer = _parse_sse(buffer)
         for event, data in events:
             yield await _filter_event(event, data, interceptor)
+    # A stream that ends in a lone CR has a complete last event after all.
+    for event, data in _parse_sse(buffer + "\n")[0] if buffer.endswith("\r") else []:
+        yield await _filter_event(event, data, interceptor)
 
 
 def _version() -> str:
