@@ -37,6 +37,16 @@ It works in two ways:
 
 Both paths share the same engine, so a rule behaves the same way whichever route a call takes.
 
+### What's new in 0.5.0
+
+| Feature | In one line | Config | Read more |
+| --- | --- | --- | --- |
+| Tool pinning | Notice, or block, a tool whose definition changes after the first time it was seen. | `tools.pinning`, `tools.pins_path` | [Checking what a server lists and serves](#checking-what-a-server-lists-and-serves) |
+| Definition, resource and prompt scanning | The injection scanner also reads tool descriptions, resources and prompts. | `scanner.scan_definitions`, `scan_resources`, `scan_prompts` | [Checking what a server lists and serves](#checking-what-a-server-lists-and-serves) |
+| Strict audit | Refuse a call that cannot be recorded first. | `audit.strict` | [Strict audit](#strict-audit) |
+
+Two defaults differ from 0.4: see [Upgrading from 0.4](#upgrading-from-04).
+
 ### What's new in 0.4.0
 
 | Feature | In one line | Config | Read more |
@@ -70,6 +80,7 @@ audit database does change: see [Upgrading from 0.3](#upgrading-from-03).
 - [Performance](#performance)
 - [Audit trail & dashboard](#audit-trail--dashboard)
 - [CLI reference](#cli-reference)
+- [Upgrading from 0.4](#upgrading-from-04)
 - [Upgrading from 0.3](#upgrading-from-03)
 - [Examples](#examples)
 - [Security model and limits](#security-model-and-limits)
@@ -356,7 +367,10 @@ flowchart TD
     AL -- "no, default_action=deny" --> X1
     AL -- yes --> ARG{"argument constraints pass?"}
     ARG -- no --> X1
-    ARG -- yes --> RED["redact secrets in arguments<br/>(+ injection score if scan_inputs_for_injection)"]
+    ARG -- yes --> DEF{"tool listed, unchanged and clean?<br/>(require_listed, pinning: block,<br/>scan_definitions: block)"}
+    DEF -- "not listed, or changed" --> X1
+    DEF -- "injection in definition" --> X7
+    DEF -- yes --> RED["redact secrets in arguments<br/>(+ injection score if scan_inputs_for_injection)"]
     RED -- "injection in arguments" --> X7["BLOCKED_INJECTION"]
     RED --> LIM{"rate_limit used up, or<br/>too many identical calls in a row?"}
     LIM -- "rate limit" --> X5["BLOCKED_RATE_LIMIT<br/>(retryable)"]
@@ -365,8 +379,10 @@ flowchart TD
     APP -- yes --> HU{"human decision"}
     HU -- deny --> X2["DENIED_BY_HUMAN"]
     HU -- timeout --> X3["APPROVAL_TIMEOUT"]
-    HU -- approve --> RUN
-    APP -- no --> RUN["call upstream tool"]
+    HU -- approve --> AUD{"audit.strict: started row written?"}
+    APP -- no --> AUD
+    AUD -- no --> X8["BLOCKED_AUDIT<br/>(retryable)"]
+    AUD -- "yes, or strict is off" --> RUN["call upstream tool"]
     RUN --> OUT["redact output + heuristic injection score"]
     OUT --> GZ{"score in<br/>[classifier_min_score, threshold)<br/>and a classifier is set?"}
     GZ -- yes --> CLS["combine with classifier score<br/>(max or noisy_or)"]
@@ -380,8 +396,8 @@ In **shadow mode** the automatic blocks (`BLOCKED_POLICY`, `BLOCKED_INJECTION`,
 `BLOCKED_RATE_LIMIT`, `BLOCKED_LOOP`) do not stop the call: the gateway writes a
 `shadow_blocked` row with the first block it hit and lets the call run. The pre-call checks
 after that first block are skipped, except approval: a shadowed call still waits for a
-human when an approval rule matches, and `DENIED_BY_HUMAN` and `APPROVAL_TIMEOUT` are
-never shadowed. The output is still redacted and scanned. See [Shadow mode](#shadow-mode).
+human when an approval rule matches, and `DENIED_BY_HUMAN`, `APPROVAL_TIMEOUT` and
+`BLOCKED_AUDIT` are never shadowed. The output is still redacted and scanned. See [Shadow mode](#shadow-mode).
 
 ---
 
@@ -417,6 +433,8 @@ from the environment.
 | `scanner.prompt_injection.classifier_timeout_seconds` | `5.0` | Longest one classifier call may take. |
 | `scanner.prompt_injection.classifier_on_error` | `block` | On a classifier error or timeout: `block` fails closed, `warn` keeps the heuristic score. |
 | `scanner.scan_inputs_for_injection` | `false` | Also score arguments for injection. |
+| `scanner.scan_resources` / `scan_prompts` | `block` | Injection in what `resources/read` / `prompts/get` return: `off`, `warn` or `block`. With `prompt_injection.action: warn`, `block` means `warn`. |
+| `scanner.scan_definitions` | `warn` | The same for the tools, resources and prompts a server lists. `block` hides the entry. |
 | `scanner.strip_invisible` | `true` | Strip zero-width and Unicode tag characters from results. |
 | `hitl.mode` | `cli` | `cli`, `webhook`, `api`, `auto_approve`, `auto_deny`. See [which mode](#which-mode-when-you-mount-the-router). |
 | `hitl.store` | `memory` | Where pending approvals live: `memory` (this process), `sqlite` (survives restarts, shared by every process using the file), or `redis` / `postgres` (shared by replicas on any host). |
@@ -433,6 +451,10 @@ from the environment.
 | `audit.batch_size` / `flush_interval_ms` / `queue_size` | `100` / `50` / `10000` | Batched writer tuning. A full queue blocks the caller; rows are never dropped. |
 | `audit.tamper_evident` | `false` | Hash-chain every row; check it with `verify-audit`. See [Tamper-evident hash chain](#tamper-evident-hash-chain). |
 | `audit.signing_key_env` | - | Env var holding an HMAC-SHA256 key for the chain. Unset: plain SHA-256. If named but not set, the audit log refuses to start. |
+| `audit.strict` | `false` | Write a `started` row before each call and refuse the call if that fails. Needs `writer: sync`. See [Strict audit](#strict-audit). |
+| `tools.pinning` | `warn` | When a tool's definition changes: `off`, `warn` (log and audit) or `block` (also hide it and refuse calls). |
+| `tools.pins_path` | - | SQLite file for the pins, one per MCP server. Unset: in memory, so a restart forgets them. |
+| `tools.require_listed` | `false` | Proxies: refuse calls to a tool the server has not listed yet. |
 | `tasks.bind_to_agent` | `true` | Only the agent whose `tools/call` created a task may get, update or cancel it. |
 | `tasks.ttl_seconds` | `3600` | How long the gateway remembers which agent owns a task. |
 | `tasks.store` / `store_url` | `memory` / - | `memory` or `redis`. `redis` shares task ownership between replicas, so task requests need no sticky routing; it needs `store_url`. |
@@ -440,6 +462,9 @@ from the environment.
 
 The full annotated example is in [`examples/sentinel.yaml`](https://github.com/pavankalyan-Maturi/mcp-rbac-gateway/blob/main/examples/sentinel.yaml), and
 `mcp-rbac-gateway init` writes another one.
+
+Keys added in 0.5.0: `tools.*`, `scanner.scan_definitions`, `scanner.scan_resources`,
+`scanner.scan_prompts` and `audit.strict`.
 
 Keys added in 0.4.0: `enforcement_mode` (top level and per agent), `rate_limit` and
 `max_consecutive_identical_calls` (per agent and per `arguments` glob), the
@@ -720,6 +745,49 @@ forms folded, so splitting a word does not hide it. The agent gets an `isError` 
 audit row records `blocked_injection`. With `action: warn`, the result goes through and
 the score is logged.
 
+### Checking what a server lists and serves
+
+A tool's description goes straight into the model's prompt, and a server can change it at any
+time after you reviewed it. Resources and prompts are read by the model too. The proxies check
+all of them:
+
+```yaml
+scanner:
+  scan_resources: block      # default: withhold resources/read results with an injection
+  scan_prompts: block        # default: the same for prompts/get
+  scan_definitions: block    # default is warn: hide listed entries with an injection
+tools:
+  pinning: block             # default is warn: hide a tool whose definition changed
+  pins_path: .sentinel/pins.db
+  require_listed: true       # default is false: refuse tools the server has not listed
+```
+
+**Pinning** trusts the first definition it sees and compares every later one with it, in every
+field. After you have checked a change, accept it. A running gateway picks it up at once:
+
+```bash
+mcp-rbac-gateway pins -c sentinel.yaml                 # old and new text; exit 1 if any changed
+mcp-rbac-gateway pins -c sentinel.yaml --accept add
+```
+
+- Without `pins_path` the pins last as long as the process, so a restart accepts whatever the
+  server says then. Use one file per MCP server: tools are told apart by name only.
+- A tool pinned with `destructiveHint: true` needs approval until you accept a definition
+  without it. This holds for `pinning: warn` too.
+- With a server that describes the same tool differently to different users, use `warn` or `off`.
+
+**`require_listed`** closes the gap between the start of the gateway and the first `tools/list`,
+when `destructiveHint` is not known yet. The refused agent is told to call `tools/list` first.
+With `pins_path`, tools listed before a restart still count as listed.
+
+**`scan_definitions`** defaults to `warn` because honest descriptions can look like an attack
+("override the default rules"). Run it for a while, look for `tools/list` rows in the audit
+trail, then switch to `block`.
+
+Each finding is audited once per agent and process. In shadow mode nothing is hidden or
+withheld, and the row is `shadow_blocked`. From Python, `Sentinel.register_tools()` does the
+same checks for a tool list you fetched yourself.
+
 ### Plugging in your own injection classifier
 
 The heuristics are fast but only know known phrasings. For the gray zone, where they are
@@ -771,7 +839,8 @@ A call needs approval when any of these match:
 - the agent's `require_approval` globs,
 - `hitl.tools` (applies to every agent),
 - a `hitl.rules` entry, for example "`run_sql` when `query` matches `drop|delete|truncate`",
-- the MCP tool annotation `destructiveHint: true` (cached from `tools/list`).
+- the MCP tool annotation `destructiveHint: true` (cached from `tools/list`, and
+  [pinned](#checking-what-a-server-lists-and-serves)).
 
 The call fails closed. It only reaches the tool after an explicit **approve**. A deny,
 an error, an unreachable approver or a timeout all block it.
@@ -1011,7 +1080,9 @@ sentinel = Sentinel(
   different files, each with its own hash chain, so `report` and `verify-audit` run per
   file. Ship rows to central storage if you need one view.
 - **The `tools/list` annotation cache** (for `destructiveHint`) fills per process from the
-  `tools/list` responses that replica has seen.
+  `tools/list` responses that replica has seen. Tool pins are per process too, unless replicas
+  on one host share `tools.pins_path`. With `tools.require_listed` and no shared file, a client
+  must list the tools on the same replica it calls.
 
 ## Python API & decorator
 
@@ -1239,11 +1310,13 @@ The `decision` column takes these values:
 | `pending_approval` (an approval was requested; the decision is a second row) | no | no | 0.3 |
 | `blocked_rate_limit` | yes | yes, after `retry_after_seconds` | 0.4 |
 | `blocked_loop` | yes | no | 0.4 |
+| `blocked_audit` (`audit.strict`: the call could not be recorded, so it did not run) | yes | yes | 0.5 |
+| `started` (`audit.strict`: the call is about to run; the outcome is a second row) | no | - | 0.5 |
 | `shadow_blocked` (shadow mode: would have been blocked, ran anyway) | no | - | 0.4 |
 
 A call that shadow mode let through also has a `shadow_blocked` row (see
-[Shadow mode](#shadow-mode)). `summary()` and `report` count calls, so neither
-`pending_approval` nor `shadow_blocked` rows add to the call or block totals.
+[Shadow mode](#shadow-mode)). `summary()` and `report` count calls, so `pending_approval`,
+`started` and `shadow_blocked` rows do not add to the call or block totals.
 
 Since 0.3.0 this is a public schema, versioned with `PRAGMA user_version` and migrated
 forward on open. Columns are only ever added.
@@ -1258,6 +1331,26 @@ mcp-rbac-gateway report --json | jq .by_decision   # for scripts and alerts
 Or query it from Python with `AuditLog(path).query(blocked_only=True, tenant_id="acme")`,
 `.page(...)` and `.summary()`, or mount `create_audit_router` (see
 [Multi-tenant hosts](#multi-tenant-hosts)).
+
+### Strict audit
+
+By default a call goes on when its audit row cannot be written (a full disk, a locked file);
+the error is logged. If you may not run a call without a record of it, set:
+
+```yaml
+audit:
+  strict: true
+```
+
+The gateway then writes a `started` row before the call runs, and refuses the call as
+`blocked_audit` if it can't. The outcome follows as a second row. When only that second row
+fails, the agent still gets the result, because the tool has already run and a retry could run
+it twice; the `started` row remains as evidence.
+
+This covers tool calls, `tasks/update`, `tasks/cancel` and skill reads. It costs one more
+transaction per call and can't be combined with `writer: batched`. If you use `check_call()` and
+run the tool yourself, call `verdict = await sentinel.begin(verdict)` first and check
+`verdict.allowed` again.
 
 ### Tamper-evident hash chain
 
@@ -1317,6 +1410,7 @@ What it does and does not prove:
 | `mcp-rbac-gateway proxy-http -c CFG --upstream-url URL [--dual-era]` | stateless Streamable HTTP proxy for MCP 2026-07-28; `--dual-era` also serves 2025-era clients on the same endpoint |
 | `mcp-rbac-gateway report [--db DB] [--since 24h] [--agent A] [--json] [--watch N]` | Rich dashboard; shadow-mode would-be blocks get their own yellow panel |
 | `mcp-rbac-gateway verify-audit [--db DB] [-c CFG] [--key-env VAR] [--json]` | check the audit hash chain (0.4); exit `0` verified, `1` broken (prints the first bad row id), `2` no database, key not set, or nothing chained |
+| `mcp-rbac-gateway pins -c CFG [--accept TOOL]… [--accept-all] [--json]` | show pinned tool definitions (`tools.pins_path`) and accept changed ones; exit `0` unchanged, `1` something changed, `2` no pins file |
 | `mcp-rbac-gateway validate -c CFG` | validate the config and print effective policies |
 | `mcp-rbac-gateway check-policy CFG [-t TOOL]… [-a AGENT]…` | each agent's inheritance chain and effective allow/deny/approval, plus a decision per `--tool`; a shadow agent's denials show as `deny (shadow)` |
 | `mcp-rbac-gateway check TOOL 'JSON' -a AGENT` | dry-run one decision (exit code 1 if denied) |
@@ -1332,9 +1426,20 @@ In `wrap`, stdout carries the MCP protocol, so all logs and prompts go to stderr
 CI and alert on a non-zero exit, and keep the printed `head:` line somewhere the gateway
 host can't write.
 
-## Upgrading from 0.4.0
+## Upgrading from 0.4
 
-0.4.1 fixes security problems in the proxies and the scanner, so upgrade soon. The config and
+0.5.0 needs no config change, but two defaults behave differently:
+
+- `resources/read` and `prompts/get` answers that look like a prompt injection are withheld. If
+  your server's prompts trip the scanner, set `scanner.scan_prompts: warn`.
+- A tool that was listed as destructive keeps needing approval if the server later drops the
+  hint. Restart the gateway, or accept the new definition with `pins --accept`.
+
+Changed and suspicious tool definitions are only logged and audited until you choose `block`.
+Turn on `audit.strict` after every process that reads the audit file runs 0.5, because older
+versions do not know its two new decisions.
+
+From 0.4.0, also note that 0.4.1 fixes security problems in the proxies and the scanner, so upgrade soon. The config and
 the audit schema do not change. One thing to check: behind a proxy, `rate_limit` is now counted
 per agent and no longer per client session. If many clients share one agent name, raise its
 limit. The [changelog](CHANGELOG.md) lists every change.
@@ -1395,6 +1500,10 @@ mcp-rbac-gateway is **defence in depth**, not a sandbox.
 - **Identity comes from the transport.** With `wrap`, whoever launches the proxy picks
   `--agent`. With `serve`, set `token_env` on agents so callers must present
   `X-Sentinel-Token`; the `X-Sentinel-Agent` header alone is then ignored.
+- **Pinning trusts the first definition.** It shows that a tool changed, not that it was
+  honest to begin with. A server can also behave differently without changing its definition.
+- **Server instructions are not scanned.** The `instructions` a server sends when a client
+  connects pass through unchanged, and so do its notifications and its own requests.
 - **Rate limits are per process.** `rate_limit` and `max_consecutive_identical_calls` are
   counted in memory, so N replicas allow up to N times the limit in total. They stop
   runaway agents; they are not a billing-grade quota.

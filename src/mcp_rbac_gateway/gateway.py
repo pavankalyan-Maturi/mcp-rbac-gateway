@@ -40,6 +40,7 @@ from .hitl import (
 from .limiter import CallLimiter
 from .mcp import RequestMeta, TaskRegistry, TaskStore, param_header_map, task_store_from_config
 from .models import AuditDecision, CallVerdict, Finding, PolicyAction, ScanResult, ToolDenial
+from .pins import ToolPins, definition_digest
 from .policy import PolicyEngine, match_any
 from .scanner import CLASSIFIER_ERROR_DETECTOR, InjectionClassifier, Scanner
 from .sync import run_sync
@@ -48,6 +49,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from .proxy import OnBlock
 
 __all__ = [
+    "DefinitionProblem",
     "ResultCheck",
     "Sentinel",
     "ToolBlockedError",
@@ -115,6 +117,15 @@ class ResultCheck(BaseModel):
     )
 
 
+class DefinitionProblem(BaseModel):
+    """Something wrong with an entry of a list the server sent (a tool, resource, prompt)."""
+
+    decision: AuditDecision = Field(description="The decision of a call it blocks.")
+    reason: str
+    block: bool = Field(description="Hide the entry and refuse calls, or only report it.")
+    check: ResultCheck | None = Field(default=None, description="The scan that found it.")
+
+
 class Sentinel:
     """Security gateway for MCP tool calls.
 
@@ -150,6 +161,17 @@ class Sentinel:
             )
         else:
             self.audit = audit
+        if self.config.audit.strict:
+            if self.audit is None:
+                raise ValueError("audit.strict needs an audit log, but auditing is off")
+            if getattr(getattr(self.audit, "config", None), "writer", "sync") != "sync":
+                raise ValueError("audit.strict needs an audit log with writer: sync")
+        self.pins = (
+            ToolPins(self.config.tools.pins_path) if self.config.tools.pinning != "off" else None
+        )
+        self._definition_checks: dict[str, ResultCheck] = {}  # by digest: lists repeat
+        self._suspect_tools: dict[str, ResultCheck] = {}  # by name, as last listed
+        self._reported: set[tuple[str, ...]] = set()
         self.tool_annotations: dict[str, dict[str, Any]] = {}
         self.tool_param_headers: dict[str, dict[str, tuple[str, ...]]] = {}
         self._owns_task_store = task_store is None
@@ -166,7 +188,43 @@ class Sentinel:
     # ----------------------------------------------------------- tool catalog
 
     def register_tools(self, tools: Iterable[Mapping[str, Any]]) -> None:
-        """Remember MCP tool annotations (``destructiveHint`` etc.) from ``tools/list``."""
+        """Learn the tools a server lists, from ``tools/list``.
+
+        Remembers their annotations (``destructiveHint`` etc.), scans their
+        definitions for prompt injection (``scanner.scan_definitions``) and pins
+        them (``tools.pinning``). :meth:`visible_tools` and :meth:`check_call`
+        then act on what was found. Async code should use
+        :meth:`register_tools_async`; see :meth:`check_result` for why.
+        """
+        tools = list(tools)
+        self._register(tools, [self.check_definition(tool) for tool in tools])
+
+    async def register_tools_async(self, tools: Iterable[Mapping[str, Any]]) -> None:
+        """:meth:`register_tools` that awaits the classifier instead of blocking."""
+        tools = list(tools)
+        self._register(tools, [await self.check_definition_async(tool) for tool in tools])
+
+    def _register(self, tools: list[Mapping[str, Any]], checks: list[ResultCheck | None]) -> None:
+        changed: list[tuple[str, Mapping[str, Any]]] = []
+        suspect: dict[str, ResultCheck] = {}
+        for tool, check in zip(tools, checks, strict=True):
+            name = tool.get("name")
+            if not isinstance(name, str):
+                continue
+            self._suspect_tools.pop(name, None)
+            if check is not None:
+                suspect[name] = check
+            if self.pins is None:
+                continue
+            if check is not None and check.blocked and self.pins.get(name) is None:
+                continue  # never trust a first definition that is itself blocked
+            if self.pins.observe(name, tool).changed:
+                changed.append((name, tool))
+        self._suspect_tools.update(suspect)
+        # A list may name a tool twice. Whatever the order, the changed one must count.
+        for name, tool in changed:
+            assert self.pins is not None
+            self.pins.observe(name, tool)
         for tool in tools:
             name = tool.get("name")
             if isinstance(name, str):
@@ -179,6 +237,85 @@ class Sentinel:
                     self.tool_param_headers[name] = headers
                 else:
                     self.tool_param_headers.pop(name, None)
+
+    def _annotations(self, tool: str) -> Mapping[str, Any] | None:
+        """The annotations approval is decided on. A pinned tool stays destructive."""
+        pin = self.pins.get(tool) if self.pins is not None else None
+        if pin is not None and pin.destructive:
+            return {"destructiveHint": True}
+        return self.tool_annotations.get(tool)
+
+    def is_listed(self, tool: str) -> bool:
+        """Whether the server has listed ``tool``, to this process or one sharing its pins."""
+        if tool in self.tool_annotations:
+            return True
+        return self.pins is not None and self.pins.get(tool) is not None
+
+    def check_definition(self, entry: Mapping[str, Any]) -> ResultCheck | None:
+        """Scan one entry of a server's list; None when nothing suspicious was found.
+
+        ``blocked`` is set when ``scanner.scan_definitions`` says to hide it.
+        """
+        if self.config.scanner.scan_definitions == "off":
+            return None
+        digest = definition_digest(entry)
+        check = self._definition_checks.get(digest)
+        if check is None:
+            scan = self.scanner.scan_output(entry)
+            if self.scanner.wants_classifier(scan.injection_score):
+                scan = run_sync(lambda: self.scanner.escalate(scan))
+            check = self._judge_definition(digest, scan)
+        return check if self.scanner.is_injection(check.injection_score) else None
+
+    async def check_definition_async(self, entry: Mapping[str, Any]) -> ResultCheck | None:
+        """:meth:`check_definition` that awaits the classifier instead of blocking."""
+        if self.config.scanner.scan_definitions == "off":
+            return None
+        digest = definition_digest(entry)
+        check = self._definition_checks.get(digest)
+        if check is None:
+            check = self._judge_definition(
+                digest, await self.scanner.escalate(self.scanner.scan_output(entry))
+            )
+        return check if self.scanner.is_injection(check.injection_score) else None
+
+    def _judge_definition(self, digest: str, scan: ScanResult) -> ResultCheck:
+        check = self._result_check(
+            scan, action=self.config.scanner.scan_definitions, where="definition"
+        ).model_copy(update={"payload": None})
+        # A classifier that failed may answer next time, so do not remember that.
+        if _classifier_error(scan) is None:
+            if len(self._definition_checks) >= _MAX_DEFINITIONS:
+                self._definition_checks.clear()
+            self._definition_checks[digest] = check
+        return check
+
+    def definition_problems(self, tool: str) -> list[DefinitionProblem]:
+        """What is wrong with the definition of ``tool``, as the server last listed it."""
+        problems = []
+        check = self._suspect_tools.get(tool)
+        if check is not None:
+            problems.append(suspicious_definition(check))
+        pin = self.pins.get(tool) if self.pins is not None else None
+        if pin is not None and pin.changed:
+            problems.append(
+                DefinitionProblem(
+                    decision=AuditDecision.BLOCKED_POLICY,
+                    reason=f"definition of tool '{tool}' changed since it was pinned: "
+                    f"{', '.join(pin.changed_fields)} (tools.pinning)",
+                    block=self.config.tools.pinning == "block",
+                )
+            )
+        return problems
+
+    def first_report(self, *key: str) -> bool:
+        """True once per ``key``: a server repeats its lists, the audit trail should not."""
+        if key in self._reported:
+            return False
+        if len(self._reported) >= _MAX_DEFINITIONS:
+            self._reported.clear()
+        self._reported.add(key)
+        return True
 
     @overload
     def visible_tools(self, agent_id: str | None, tools: Iterable[str]) -> list[str]: ...
@@ -199,7 +336,7 @@ class Sentinel:
         policy would refuse. A tool is visible unless a ``deny`` rule matches
         (anywhere in the inheritance chain), and then only if an ``allow`` rule
         matches or ``default_action`` is ``allow``. Tools that need approval
-        are visible.
+        are visible. A registered tool whose definition is blocked is not.
         """
         agent = self.agent_or_default(agent_id)
         # Shadow mode hides nothing: hiding a tool would change what the agent does.
@@ -207,7 +344,10 @@ class Sentinel:
         out: list[Any] = []
         for tool in tools:
             name = tool if isinstance(tool, str) else str(tool.get("name", ""))
-            if shadow or self.policy.is_tool_visible(agent, name):
+            if shadow or (
+                self.policy.is_tool_visible(agent, name)
+                and not any(p.block for p in self.definition_problems(name))
+            ):
                 out.append(tool)
         return out
 
@@ -228,10 +368,10 @@ class Sentinel:
             if match_any(tool, self.policy.effective_policy(agent).require_approval):
                 return f"tool '{tool}' requires human approval for agent '{agent}'"
             allowed = decision if decision.action is not PolicyAction.DENY else None
-            return self.gate.approval_reason(
-                tool, raw_args, allowed, self.tool_annotations.get(tool)
-            )
+            return self.gate.approval_reason(tool, raw_args, allowed, self._annotations(tool))
         if decision.action is PolicyAction.DENY:
+            return None
+        if any(p.block for p in self.definition_problems(tool)):
             return None
         inj = self.config.scanner.prompt_injection
         if self.config.scanner.scan_inputs_for_injection and inj.action == "block":
@@ -242,7 +382,7 @@ class Sentinel:
             agent, tool, raw_args, tenant_id=ctx.tenant_id, session_id=ctx.session_id, consume=False
         ):
             return None
-        return self.gate.approval_reason(tool, raw_args, decision, self.tool_annotations.get(tool))
+        return self.gate.approval_reason(tool, raw_args, decision, self._annotations(tool))
 
     @staticmethod
     def resolve_context(context: CallContext | None = None) -> CallContext:
@@ -264,6 +404,7 @@ class Sentinel:
         context: CallContext | None = None,
         rate_context: CallContext | None = None,
         wait: bool = True,
+        listed_only: bool = False,
     ) -> CallVerdict:
         """Run policy, input scanning and approval for one call.
 
@@ -287,10 +428,18 @@ class Sentinel:
         ``rate_context`` (default: ``context``) is the context ``rate_limit`` is
         counted under. Pass one without a ``session_id`` when the session id in
         ``context`` was chosen by the caller, as the proxies do.
+
+        ``listed_only`` refuses a tool that no :meth:`register_tools` call has
+        named; the proxies pass ``tools.require_listed``.
+
+        With ``audit.strict``, pass an allowed verdict to :meth:`begin` before
+        you run the call yourself. :meth:`call` and the proxies do so.
         """
         agent = self.agent_or_default(agent_id)
         ctx = context or current_call_context() or CallContext()
-        verdict = await self._check_call(agent, tool, arguments, ctx, wait, rate_context or ctx)
+        verdict = await self._check_call(
+            agent, tool, arguments, ctx, wait, rate_context or ctx, listed_only
+        )
         if not self._shadowed(verdict):
             return verdict
         return await self._shadow_call(verdict, arguments, ctx, wait)
@@ -326,7 +475,7 @@ class Sentinel:
         reason = (
             f"tool '{tool}' requires human approval for agent '{agent}'"
             if approval_glob
-            else self.gate.approval_reason(tool, raw_args, None, self.tool_annotations.get(tool))
+            else self.gate.approval_reason(tool, raw_args, None, self._annotations(tool))
         )
         if reason is not None:
             return await self._request_approval(
@@ -348,6 +497,7 @@ class Sentinel:
         ctx: CallContext,
         wait: bool,
         rate_ctx: CallContext,
+        listed_only: bool,
     ) -> CallVerdict:
         raw_args = dict(arguments or {})
 
@@ -365,6 +515,26 @@ class Sentinel:
                 arguments=safe_args,
                 findings=findings,
             )
+        if listed_only and not self.is_listed(tool):
+            return CallVerdict(
+                agent_id=agent,
+                tool=tool,
+                decision=AuditDecision.BLOCKED_POLICY,
+                reason=f"the server has not listed tool '{tool}' yet: call tools/list first "
+                "(tools.require_listed)",
+                arguments=safe_args,
+                findings=findings,
+            )
+        for problem in self.definition_problems(tool):
+            if problem.block:
+                return CallVerdict(
+                    agent_id=agent,
+                    tool=tool,
+                    decision=problem.decision,
+                    reason=problem.reason,
+                    arguments=safe_args,
+                    findings=findings,
+                )
 
         inj = self.config.scanner.prompt_injection
         if self.config.scanner.scan_inputs_for_injection and self.scanner.wants_classifier(
@@ -406,9 +576,7 @@ class Sentinel:
                 retry_after_seconds=hit.retry_after_seconds,
             )
 
-        reason = self.gate.approval_reason(
-            tool, raw_args, decision, self.tool_annotations.get(tool)
-        )
+        reason = self.gate.approval_reason(tool, raw_args, decision, self._annotations(tool))
         if reason is not None:
             return await self._request_approval(agent, tool, safe_args, findings, reason, ctx, wait)
 
@@ -601,26 +769,53 @@ class Sentinel:
             scan = run_sync(lambda: self.scanner.escalate(scan))
         return self._result_check(scan, agent_id)
 
-    async def check_result_async(self, result: Any, *, agent_id: str | None = None) -> ResultCheck:
-        """:meth:`check_result` that awaits the classifier instead of blocking."""
+    async def check_result_async(
+        self,
+        result: Any,
+        *,
+        agent_id: str | None = None,
+        kind: Literal["tool", "resource", "prompt"] = "tool",
+    ) -> ResultCheck:
+        """:meth:`check_result` that awaits the classifier instead of blocking.
+
+        ``kind`` says what ``result`` is: ``scanner.scan_resources`` or
+        ``scanner.scan_prompts`` then decides whether an injection is withheld.
+        """
+        action: str | None = None
+        if kind != "tool":
+            cfg = self.config.scanner
+            action = cfg.scan_resources if kind == "resource" else cfg.scan_prompts
+            if action == "off":
+                redacted = self.scanner.redact(result, direction="output")
+                return ResultCheck(payload=redacted.payload, findings=redacted.findings)
         scan: ScanResult = self.scanner.scan_output(result)
         await self.scanner.escalate(scan)
-        return self._result_check(scan, agent_id)
+        where = "tool output" if kind == "tool" else f"{kind} content"
+        return self._result_check(scan, agent_id, action=action, where=where)
 
-    def _result_check(self, scan: ScanResult, agent_id: str | None = None) -> ResultCheck:
+    def _result_check(
+        self,
+        scan: ScanResult,
+        agent_id: str | None = None,
+        *,
+        action: str | None = None,
+        where: str = "tool output",
+    ) -> ResultCheck:
+        """``action`` may soften ``prompt_injection.action``, never harden it."""
         inj = self.config.scanner.prompt_injection
+        block = inj.action == "block" and action in (None, "block")
         if not self.scanner.is_injection(scan.injection_score):
             warn = _classifier_error(scan)
             if warn is not None:
-                logger.warning("injection classifier failed on tool output: %s", warn)
+                logger.warning("injection classifier failed on %s: %s", where, warn)
         if self.scanner.is_injection(scan.injection_score):
             detectors = sorted({f.detector for f in scan.injection_findings})
-            reason = _classifier_failure(scan, "tool output") or (
-                f"possible prompt injection in tool output "
+            reason = _classifier_failure(scan, where) or (
+                f"possible prompt injection in {where} "
                 f"(score {scan.injection_score:.2f}: {', '.join(detectors)})"
             )
             if (
-                inj.action == "block"
+                block
                 and agent_id is not None
                 and self.policy.enforcement_mode(agent_id) == "shadow"
             ):
@@ -631,7 +826,7 @@ class Sentinel:
                     injection_score=scan.injection_score,
                     shadow_reason=reason,
                 )
-            if inj.action == "block":
+            if block:
                 return ResultCheck(
                     payload=scan.payload,
                     findings=scan.findings,
@@ -645,6 +840,47 @@ class Sentinel:
         )
 
     # ----------------------------------------------------------------- audit
+
+    async def begin(self, verdict: CallVerdict, **kwargs: Any) -> CallVerdict:
+        """``audit.strict``: record that an allowed call is about to run.
+
+        Returns ``verdict``, or a ``blocked_audit`` one when the ``started`` row
+        cannot be written: the call must then not run, in shadow mode either.
+        Without ``audit.strict`` it does nothing. Takes the keyword arguments of
+        :meth:`build_event`.
+        """
+        if self.audit is None or not self.config.audit.strict or not verdict.allowed:
+            return verdict
+        try:
+            await self.audit.record(self._started(verdict, kwargs))
+        except Exception:
+            return self._audit_down(verdict)
+        return verdict
+
+    def begin_sync(self, verdict: CallVerdict, **kwargs: Any) -> CallVerdict:
+        """Blocking form of :meth:`begin`, for sync code."""
+        if self.audit is None or not self.config.audit.strict or not verdict.allowed:
+            return verdict
+        try:
+            self.audit.record_sync(self._started(verdict, kwargs))
+        except Exception:
+            return self._audit_down(verdict)
+        return verdict
+
+    def _started(self, verdict: CallVerdict, kwargs: dict[str, Any]) -> AuditEvent:
+        return self.build_event(verdict, decision=AuditDecision.STARTED, **kwargs)
+
+    @staticmethod
+    def _audit_down(verdict: CallVerdict) -> CallVerdict:
+        logger.exception("audit.strict: refused %s, cannot write the audit trail", verdict.tool)
+        return verdict.model_copy(
+            update={
+                "decision": AuditDecision.BLOCKED_AUDIT,
+                "reason": "the call could not be recorded in the audit trail (audit.strict)",
+                "shadow_decision": None,
+                "shadow_reason": None,
+            }
+        )
 
     async def record(self, verdict: CallVerdict, **kwargs: Any) -> None:
         """Write one audit row. Takes the keyword arguments of :meth:`build_event`.
@@ -848,6 +1084,10 @@ class Sentinel:
         transport: str,
         ctx: CallContext,
     ) -> T:
+        verdict = await self.begin(verdict, transport=transport, context=ctx)
+        if not verdict.allowed:
+            await self.record(verdict, transport=transport, context=ctx)
+            raise ToolBlockedError(verdict, verdict.reason, verdict.decision)
         try:
             result = await fn(verdict.arguments)
         except Exception as exc:
@@ -996,6 +1236,10 @@ class Sentinel:
         transport: str,
         ctx: CallContext,
     ) -> T:
+        verdict = self.begin_sync(verdict, transport=transport, context=ctx)
+        if not verdict.allowed:
+            self.record_sync(verdict, transport=transport, context=ctx)
+            raise ToolBlockedError(verdict, verdict.reason, verdict.decision)
         try:
             result = fn(verdict.arguments)
         except Exception as exc:
@@ -1167,6 +1411,24 @@ class Sentinel:
                 store_close()
         if self._owns_task_store:
             self.tasks.close()
+        if self.pins is not None:
+            self.pins.close()
+
+
+_MAX_DEFINITIONS = 10_000  # a server that never repeats itself must not fill the memory
+
+
+def suspicious_definition(check: ResultCheck) -> DefinitionProblem:
+    """The problem of a list entry that :meth:`Sentinel.check_definition` flagged."""
+    detectors = sorted({f.detector for f in check.findings if f.kind == "injection"})
+    return DefinitionProblem(
+        decision=AuditDecision.BLOCKED_INJECTION,
+        reason=check.reason
+        or f"possible prompt injection in definition (score {check.injection_score:.2f}: "
+        f"{', '.join(detectors)})",
+        block=check.blocked,
+        check=check,
+    )
 
 
 def _classifier_error(scan: ScanResult) -> str | None:

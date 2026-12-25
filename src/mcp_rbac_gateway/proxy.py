@@ -3,13 +3,16 @@
 The proxy speaks JSON-RPC 2.0 and only interprets the messages it needs to:
 
 * ``tools/list`` responses are filtered so an agent never even *sees* tools it
-  may not call, and tool annotations are cached (``destructiveHint``).
+  may not call, and tool annotations are cached (``destructiveHint``). Tool
+  definitions are pinned and scanned for prompt injection; so are the entries
+  of ``resources/list``, ``resources/templates/list`` and ``prompts/list``
+  (scanned only).
 * ``tools/call`` requests are checked by :meth:`Sentinel.check_call`. Blocked
   calls are answered by the proxy itself with an MCP tool error
   (``isError: true``), so the model gets a readable explanation and the
   upstream server never sees the call.
 * ``tools/call`` responses are redacted and scanned for prompt injection.
-* ``resources/read`` and ``prompts/get`` responses are redacted.
+* ``resources/read`` and ``prompts/get`` responses are redacted and scanned too.
 * JSON-RPC errors, and replies that match no request the proxy saw, are redacted
   and scanned like tool results.
 * Requests sent without an ``id`` and nested batches are refused: neither is valid
@@ -36,7 +39,13 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from urllib.parse import urljoin
 
 from .context import CallContext, current_call_context
-from .gateway import ResultCheck, Sentinel, ToolBlockedError
+from .gateway import (
+    DefinitionProblem,
+    ResultCheck,
+    Sentinel,
+    ToolBlockedError,
+    suspicious_definition,
+)
 from .mcp import (
     HEADER_MISMATCH,
     NAME_SOURCES,
@@ -52,6 +61,7 @@ from .mcp import (
     skill_path,
 )
 from .models import AuditDecision, CallVerdict, ToolDenial
+from .pins import definition_digest
 
 if TYPE_CHECKING:  # pragma: no cover
     from fastapi import FastAPI
@@ -104,7 +114,7 @@ class _PendingCall:
     verdict: CallVerdict
     started: float
     meta: RequestMeta = field(default_factory=RequestMeta)
-    kind: Literal["tool", "task", "skill_content"] = "tool"
+    kind: Literal["tool", "task", "skill_content", "resource", "prompt"] = "tool"
     task_id: str | None = None
 
 
@@ -116,6 +126,12 @@ class Intercepted:
     respond: JSON | None = None  # message to send straight back to the client
 
 
+# Lists other than tools/list and skills/list: the key their entries are under.
+_ENTRY_LISTS = {
+    "resources/list": "resources",
+    "resources/templates/list": "resourceTemplates",
+    "prompts/list": "prompts",
+}
 _TERMINAL_TASK_STATES = frozenset({"completed", "failed", "cancelled"})
 
 
@@ -137,7 +153,7 @@ class MessageInterceptor:
     _calls: dict[str, _PendingCall] = field(default_factory=dict)
     _lists: set[str] = field(default_factory=set)
     _skill_lists: set[str] = field(default_factory=set)
-    _redact_only: set[str] = field(default_factory=set)
+    _entry_lists: dict[str, str] = field(default_factory=dict)
     _forwarded: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -191,11 +207,33 @@ class MessageInterceptor:
             self._lists.add(key)
         elif method == "skills/list":
             self._skill_lists.add(key)
-        elif method in ("resources/read", "prompts/get"):
-            self._redact_only.add(key)
+        elif method in _ENTRY_LISTS:
+            self._entry_lists[key] = method
+        elif method in ("resources/read", "resources/directory/read", "prompts/get"):
+            self._expect_content(key, verdict, params, meta)
         else:
             self._forwarded.add(key)
         return Intercepted(forward=msg)
+
+    def _expect_content(
+        self, key: str, verdict: CallVerdict, params: JSON, meta: RequestMeta
+    ) -> None:
+        """Remember a request whose answer is content the model will read."""
+        prompt = verdict.method == "prompts/get"
+        name = str(params.get("name" if prompt else "uri", ""))
+        target = f"{'prompt' if prompt else 'resource'}:{name}"
+        # Its shadow row, if any, was written when the request came in.
+        update = {
+            "tool": self.sentinel.scanner.redact_text(target)[0],
+            "shadow_decision": None,
+            "shadow_reason": None,
+        }
+        self._calls[key] = _PendingCall(
+            verdict.model_copy(update=update),
+            time.perf_counter(),
+            meta,
+            kind="prompt" if prompt else "resource",
+        )
 
     async def _refuse_without_id(self, msg: JSON, method: str) -> Intercepted:
         """A request sent as a notification. Never forwarded, in shadow mode either."""
@@ -236,7 +274,9 @@ class MessageInterceptor:
             context=context,
             # Not session_id: the client picks it, so it must not buy a new budget.
             rate_context=self.context or CallContext(),
+            listed_only=self.sentinel.config.tools.require_listed,
         )
+        verdict = await self._begin(verdict, msg["id"], meta)
         if not verdict.allowed:
             await self._record(verdict, started, msg["id"], meta)
             logger.info("blocked %s for %s: %s", tool, verdict.agent_id, verdict.reason)
@@ -279,6 +319,8 @@ class MessageInterceptor:
                 return Intercepted(
                     respond=_error(msg["id"], -32602, f"Unknown or expired taskId '{task_id}'")
                 )
+        if method not in ("tasks/get", "tasks/result"):  # those only fetch an outcome
+            verdict = await self._begin(verdict, msg["id"], meta)
         if not verdict.allowed:
             return await self._refuse(msg, verdict, meta, started)
         forwarded = msg
@@ -299,14 +341,16 @@ class MessageInterceptor:
         verdict = self.sentinel.check_method(
             self.agent, method, f"skill:{path}" if path else "skill:", skill=path
         )
+        if method != "resources/directory/read":  # a listing: not audited
+            verdict = await self._begin(verdict, msg["id"], meta)
         if not verdict.allowed:
             return await self._refuse(msg, verdict, meta, started)
-        if method == "resources/directory/read":
-            self._redact_only.add(_key(msg["id"]))
-        else:
-            self._calls[_key(msg["id"])] = _PendingCall(
-                verdict, started, meta, kind="skill_content"
-            )
+        self._calls[_key(msg["id"])] = _PendingCall(
+            verdict,
+            started,
+            meta,
+            kind="resource" if method == "resources/directory/read" else "skill_content",
+        )
         return Intercepted(forward=msg)
 
     async def _refuse(
@@ -318,6 +362,17 @@ class MessageInterceptor:
             f"{BLOCK_PREFIX} {verdict.method} blocked ({verdict.decision.value}): {verdict.reason}"
         )
         return Intercepted(respond=_error(msg["id"], POLICY_DENIED, text))
+
+    async def _begin(self, verdict: CallVerdict, request_id: Any, meta: RequestMeta) -> CallVerdict:
+        """Refuses the call when ``audit.strict`` is on and it cannot be recorded."""
+        return await self.sentinel.begin(
+            verdict,
+            transport=self.transport,
+            request_id=request_id,
+            session_id=self.session_id,
+            meta=meta,
+            context=self.context or CallContext(),
+        )
 
     async def _record(
         self, verdict: CallVerdict, started: float, request_id: Any, meta: RequestMeta, **kw: Any
@@ -353,24 +408,21 @@ class MessageInterceptor:
         msg = {k: v for k, v in msg.items() if k not in drop}
         key = _key(msg.get("id"))
         if failed:
-            for known in (self._lists, self._skill_lists, self._redact_only, self._forwarded):
+            for known in (self._lists, self._skill_lists, self._forwarded):
                 known.discard(key)
+            self._entry_lists.pop(key, None)
             return await self._finish_error(msg, self._calls.pop(key, None))
         if key in self._forwarded:
             self._forwarded.discard(key)
             return msg
         if key in self._lists:
             self._lists.discard(key)
-            return self._filter_tool_list(msg)
+            return await self._filter_tool_list(msg)
+        if key in self._entry_lists:
+            return await self._filter_entries(msg, self._entry_lists.pop(key))
         if key in self._skill_lists:
             self._skill_lists.discard(key)
             return self._filter_skill_list(msg)
-        if key in self._redact_only:
-            self._redact_only.discard(key)
-            if isinstance(msg.get("result"), dict):
-                scan = self.sentinel.scanner.redact(msg["result"], direction="output")
-                return {**msg, "result": scan.payload}
-            return msg
         pending = self._calls.pop(key, None)
         if pending is None:
             return await self._finish_unmatched(msg)
@@ -378,6 +430,8 @@ class MessageInterceptor:
             return await self._finish_task_request(msg, pending)
         if pending.kind == "skill_content":
             return await self._finish_skill_read(msg, pending)
+        if pending.kind in ("resource", "prompt"):
+            return await self._finish_content(msg, pending)
         return await self._finish_call(msg, pending)
 
     def _unmatched_verdict(self) -> CallVerdict:
@@ -403,7 +457,7 @@ class MessageInterceptor:
         if (
             check.blocked
             or check.shadow_reason is not None
-            or (pending is not None and pending.kind != "skill_content")
+            or (pending is not None and pending.kind in ("tool", "task"))
         ):
             shown = error if isinstance(error, dict) else {"message": error}
             await self._record(
@@ -422,7 +476,9 @@ class MessageInterceptor:
 
     async def _finish_unmatched(self, msg: JSON) -> JSON:
         """A reply to no known request, e.g. one redelivered on a new stream."""
-        msg = self._filter_skill_list(self._filter_tool_list(msg))
+        msg = self._filter_skill_list(await self._filter_tool_list(msg))
+        for method in _ENTRY_LISTS:
+            msg = await self._filter_entries(msg, method)
         check = await self.sentinel.check_result_async(msg.get("result"), agent_id=self.agent)
         if check.blocked or check.shadow_reason is not None:
             await self._record(
@@ -441,17 +497,77 @@ class MessageInterceptor:
             return {**msg, "result": tool_error_result(text, modern=modern)}
         return {**msg, "result": check.payload}
 
-    def _filter_tool_list(self, msg: JSON) -> JSON:
+    async def _filter_tool_list(self, msg: JSON) -> JSON:
         result = msg.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
             return msg
-        tools = result["tools"]
-        self.sentinel.register_tools(tools)
+        tools = [tool for tool in result["tools"] if isinstance(tool, dict)]
+        await self.sentinel.register_tools_async(tools)
         visible = self.sentinel.visible_tools(self.agent, tools)
+        for tool in tools:
+            name = str(tool.get("name", ""))
+            if self.sentinel.policy.is_tool_visible(self.agent, name):
+                for problem in self.sentinel.definition_problems(name):
+                    await self._report(problem, "tools/list", name, tool)
         hidden = len(tools) - len(visible)
         if hidden:
             logger.info("hid %d tool(s) from agent %s", hidden, self.agent)
         return {**msg, "result": {**result, "tools": visible}}
+
+    async def _filter_entries(self, msg: JSON, method: str) -> JSON:
+        """Scan a list of resources, resource templates or prompts; hide what is blocked."""
+        result = msg.get("result")
+        key = _ENTRY_LISTS[method]
+        if not isinstance(result, dict) or not isinstance(result.get(key), list):
+            return msg
+        shadow = self.sentinel.policy.enforcement_mode(self.agent) == "shadow"
+        kept = []
+        for entry in result[key]:
+            check = await self.sentinel.check_definition_async({"entry": entry})
+            if check is not None:
+                problem = suspicious_definition(check)
+                name = entry.get("name") if isinstance(entry, dict) else None
+                await self._report(problem, method, str(name), {"entry": entry})
+                if problem.block and not shadow:
+                    continue
+            kept.append(entry)
+        return {**msg, "result": {**result, key: kept}}
+
+    async def _report(
+        self, problem: DefinitionProblem, method: str, name: str, entry: JSON
+    ) -> None:
+        """Log and audit a suspicious or changed list entry, once."""
+        digest = definition_digest(entry)
+        if not self.sentinel.first_report(self.agent, method, name, digest, problem.reason):
+            return
+        shadow = problem.block and self.sentinel.policy.enforcement_mode(self.agent) == "shadow"
+        logger.warning(
+            "%s %s for %s: %s",
+            "hid" if problem.block and not shadow else "suspicious",
+            name,
+            self.agent,
+            problem.reason,
+        )
+        decision = problem.decision if problem.block else AuditDecision.ALLOWED
+        if shadow:
+            decision = AuditDecision.SHADOW_BLOCKED
+        verdict = CallVerdict(
+            agent_id=self.agent,
+            tool=self.sentinel.scanner.redact_text(name)[0],
+            method=method,
+            decision=decision,
+            reason=problem.reason,
+            arguments={},
+            shadow_decision=problem.decision if shadow else None,
+        )
+        await self._record(
+            verdict,
+            time.perf_counter(),
+            None,
+            RequestMeta(),
+            decision=decision,
+            result_check=problem.check,
+        )
 
     def _filter_skill_list(self, msg: JSON) -> JSON:
         result = msg.get("result")
@@ -583,6 +699,29 @@ class MessageInterceptor:
                 is_error=is_error,
             )
         return {**msg, "result": payload}
+
+    async def _finish_content(self, msg: JSON, pending: _PendingCall) -> JSON:
+        """The answer to resources/read, resources/directory/read or prompts/get."""
+        verdict = pending.verdict
+        kind: Literal["resource", "prompt"] = "prompt" if pending.kind == "prompt" else "resource"
+        check = await self.sentinel.check_result_async(
+            msg.get("result"), agent_id=verdict.agent_id, kind=kind
+        )
+        # Ordinary reads are not audited; a suspicious one is, whatever is done about it.
+        if check.blocked or self.sentinel.scanner.is_injection(check.injection_score):
+            await self._record(
+                verdict,
+                pending.started,
+                msg["id"],
+                pending.meta,
+                decision=AuditDecision.BLOCKED_INJECTION if check.blocked else None,
+                reason=check.reason,
+                result_check=check,
+            )
+        if check.blocked:
+            text = f"{BLOCK_PREFIX} {kind.capitalize()} withheld: {check.reason}"
+            return _error(msg["id"], POLICY_DENIED, text)
+        return {**msg, "result": check.payload}
 
     async def _finish_skill_read(self, msg: JSON, pending: _PendingCall) -> JSON:
         verdict = pending.verdict

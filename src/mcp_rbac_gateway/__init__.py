@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from .approvals import (
     ApprovalRecord,
@@ -47,6 +47,7 @@ from .models import (
     ScanResult,
     ToolDenial,
 )
+from .pins import ToolPin, ToolPins
 from .policy import PolicyEngine
 from .proxy import (
     DualHttpProxy,
@@ -108,6 +109,8 @@ __all__ = [
     "TaskStore",
     "ToolBlockedError",
     "ToolDenial",
+    "ToolPin",
+    "ToolPins",
     "WebhookApprover",
     "__version__",
     "agent_context",

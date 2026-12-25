@@ -618,15 +618,15 @@ class AuditLog:
         tool_calls: dict[str, list[int]] = {}
         redactions = injections = 0
         blocked_values = {d.value for d in AuditDecision if d.is_block}
-        requested = AuditDecision.PENDING_APPROVAL.value
+        not_calls = {AuditDecision.PENDING_APPROVAL.value, AuditDecision.STARTED.value}
         shadow_value = AuditDecision.SHADOW_BLOCKED.value
         shadow: dict[tuple[str, str, str, str], int] = {}
         calls = 0
         for r in rows:
             decision = r["decision"]
             by_decision[decision] = by_decision.get(decision, 0) + 1
-            if decision == requested:
-                continue  # an approval request, not a separate call
+            if decision in not_calls:
+                continue  # an approval request or a strict-audit start, not a separate call
             if decision == shadow_value:
                 # A would-be block; the call itself has its own row.
                 labels = _as_dict(_loads(r["labels"])) or {}

@@ -348,6 +348,8 @@ _DECISION_STYLE = {
     AuditDecision.SHADOW_BLOCKED.value: "bold yellow",
     AuditDecision.BLOCKED_RATE_LIMIT.value: "yellow",
     AuditDecision.BLOCKED_LOOP.value: "bright_magenta",
+    AuditDecision.BLOCKED_AUDIT.value: "bright_red",
+    AuditDecision.STARTED.value: "blue",
 }
 
 
@@ -627,6 +629,83 @@ def verify_audit(
         raise typer.Exit(2)
 
 
+# --------------------------------------------------------------------- pins
+
+
+@app.command()
+def pins(
+    config: ConfigOpt = Path("sentinel.yaml"),
+    accept: Annotated[
+        list[str] | None,
+        typer.Option("--accept", help="Pin the latest definition of this tool (repeatable)."),
+    ] = None,
+    accept_all: Annotated[
+        bool, typer.Option("--accept-all", help="Pin the latest definition of every tool.")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the pins as JSON.")] = False,
+) -> None:
+    """Show the pinned tool definitions (tools.pins_path) and accept changed ones.
+
+    A running gateway picks up an accepted definition at once. Exits 1 while a
+    definition differs from its pin.
+    """
+    path = _load(config).tools.pins_path
+    if path is None:
+        err.print("[red]tools.pins_path is not set:[/] pins are in the memory of the gateway")
+        raise typer.Exit(2)
+    if not Path(path).exists():
+        err.print(f"[yellow]no pins at {escape(path)} yet[/] - list the tools through the gateway")
+        raise typer.Exit(2)
+    from .pins import ToolPins
+
+    store = ToolPins(path)
+    try:
+        unknown = [name for name in accept or [] if store.get(name) is None]
+        if unknown:
+            raise typer.BadParameter(f"no pin for: {', '.join(unknown)}")
+        for name in [p.name for p in store.all() if p.changed] if accept_all else accept or []:
+            store.accept(name)
+        rows = store.all()
+    finally:
+        store.close()
+    if as_json:
+        payload = [
+            {
+                "name": p.name,
+                "changed": p.changed,
+                "changed_fields": p.changed_fields,
+                "pinned_at": p.pinned_at,
+                "pinned": json.loads(p.pinned_definition),
+                "latest": json.loads(p.seen_definition),
+            }
+            for p in rows
+        ]
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        table = Table(title=f"tool pins: {escape(path)}", box=box.ROUNDED)
+        for col in ("tool", "pinned", "status"):
+            table.add_column(col, overflow="fold")
+        for p in rows:
+            status = Text("changed: " + ", ".join(p.changed_fields), style="red")
+            table.add_row(
+                Text(p.name),
+                datetime.fromtimestamp(p.pinned_at).strftime("%Y-%m-%d %H:%M"),
+                status if p.changed else Text("ok", style="green"),
+            )
+        out.print(table)
+        for p in rows:
+            if p.changed:
+                old, new = json.loads(p.pinned_definition), json.loads(p.seen_definition)
+                for key in sorted({*old, *new}):
+                    if old.get(key) != new.get(key):
+                        # repr-like JSON: hidden characters in a definition show up escaped.
+                        out.print(Text(f"{p.name} {json.dumps(key)}"), soft_wrap=True)
+                        out.print(Text(f"  - {json.dumps(old.get(key))}"), soft_wrap=True)
+                        out.print(Text(f"  + {json.dumps(new.get(key))}"), soft_wrap=True)
+    if any(p.changed for p in rows):
+        raise typer.Exit(1)
+
+
 # ----------------------------------------------------------------- validate
 
 
@@ -856,6 +935,7 @@ hitl:
 audit:
   path: .sentinel/audit.db
   log_arguments: true
+  # strict: true                    # refuse a call that cannot be recorded first
 
 tasks:
   bind_to_agent: true                # only the creating agent may poll/cancel a task
@@ -865,6 +945,11 @@ tasks:
 upstream:
   command: ["python", "-m", "my_mcp_server"]
   # url: http://127.0.0.1:8000/mcp
+
+tools:
+  pinning: warn                      # off | warn | block tools whose definition changes
+  # pins_path: .sentinel/pins.db     # remember pins across restarts (one file per server)
+  # require_listed: true             # refuse tools the server has not listed yet
 """
 
 

@@ -23,6 +23,7 @@ least-privilege policies and human approval for anything destructive.
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import math
 import re
@@ -252,6 +253,9 @@ def _readable(text: str, filler: str = "") -> str:
     return unicodedata.normalize("NFKC", _UNSEEN.sub(filler, text))
 
 
+_URLSAFE = str.maketrans("-_", "+/")
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+
 # Finding.detector values written by classifier escalation.
 CLASSIFIER_DETECTOR = "classifier"
 CLASSIFIER_ERROR_DETECTOR = "classifier_error"
@@ -390,7 +394,7 @@ class Scanner:
             return 0.0, []
         findings: list[Finding] = []
         hit_weights: dict[str, float] = {}
-        for path, text in _iter_strings(payload, "$", keys=True):
+        for path, text in _iter_strings(self._decode_blobs(payload), "$", keys=True):
             views = [text]
             if not text.isascii():
                 views += [v for v in (_readable(text), _readable(text, " ")) if v != text]
@@ -419,6 +423,35 @@ class Scanner:
         for w in hit_weights.values():
             remaining *= 1.0 - w
         return round(1.0 - remaining, 4), findings
+
+    def _decode_blobs(self, value: Any) -> Any:
+        """``value`` with each base64 ``blob`` (MCP resource contents) as the text it holds.
+
+        The text is redacted, because redaction only saw its base64 form. A blob that
+        is not text, such as an image, becomes the empty string.
+        """
+        if isinstance(value, dict):
+            return {
+                k: self._decode_blob(v)
+                if k == "blob" and isinstance(v, str)
+                else self._decode_blobs(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self._decode_blobs(v) for v in value]
+        return value
+
+    def _decode_blob(self, blob: str) -> str:
+        compact = "".join(blob.split()).translate(_URLSAFE)
+        try:
+            raw = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True)
+        except ValueError:
+            return blob  # not base64: read it as it stands
+        try:
+            text = raw.decode("utf-16" if raw[:2] in _UTF16_BOMS else "utf-8")
+        except UnicodeDecodeError:
+            return ""
+        return self.redact_text(text)[0]
 
     def _safe_excerpt(self, excerpt: str) -> str:
         redacted, hits = self.redact_text(
@@ -454,7 +487,8 @@ class Scanner:
             return result
         assert self.classifier is not None
         cfg = self.config.prompt_injection
-        text = "\n".join(t for _, t in _iter_strings(result.payload, "$", keys="prose"))
+        payload = self._decode_blobs(result.payload)
+        text = "\n".join(t for _, t in _iter_strings(payload, "$", keys="prose"))
         heuristic = result.injection_score
         try:
             pending = self.classifier.classify(text)

@@ -29,6 +29,7 @@ __all__ = [
     "ScannerConfig",
     "SentinelConfig",
     "TasksConfig",
+    "ToolsConfig",
     "UpstreamConfig",
     "WebhookConfig",
     "load_config",
@@ -299,6 +300,14 @@ DEFAULT_INPUT_DETECTORS: tuple[str, ...] = (
 )
 
 
+ScanMode = Literal["off", "warn", "block"]
+
+
+def _yaml_off(value: Any) -> Any:
+    """YAML reads a bare ``off`` as false."""
+    return "off" if value is False else value
+
+
 class ScannerConfig(_Strict):
     enabled: bool = True
     redact_inputs: bool = True
@@ -314,8 +323,23 @@ class ScannerConfig(_Strict):
     custom_patterns: list[CustomPattern] = Field(default_factory=list)
     prompt_injection: InjectionConfig = Field(default_factory=InjectionConfig)
     scan_inputs_for_injection: bool = False
+    scan_resources: ScanMode = Field(
+        default="block",
+        description="Prompt injection in what resources/read returns: block withholds it, warn "
+        "logs and audits it. prompt_injection.action: warn turns block into warn.",
+    )
+    scan_prompts: ScanMode = Field(default="block", description="The same for prompts/get.")
+    scan_definitions: ScanMode = Field(
+        default="warn",
+        description="The same for the tools, resources and prompts a server lists: block hides "
+        "the entry, and refuses calls to a hidden tool.",
+    )
     strip_invisible: bool = Field(
         default=True, description="Strip zero-width and Unicode tag characters from tool results."
+    )
+
+    _off = field_validator("scan_resources", "scan_prompts", "scan_definitions", mode="before")(
+        _yaml_off
     )
 
     def resolved_input_detectors(self) -> list[str]:
@@ -427,6 +451,41 @@ class AuditConfig(_Strict):
         "key. Without it rows use plain SHA-256, which proves integrity only against edits "
         "that do not recompute the chain.",
     )
+    strict: bool = Field(
+        default=False,
+        description="Write a started row before each call runs, and refuse the call when that "
+        "row cannot be written. Needs writer: sync.",
+    )
+
+    @model_validator(mode="after")
+    def _strict_needs_sync(self) -> AuditConfig:
+        if self.strict and not self.enabled:
+            raise ValueError("audit.strict needs audit.enabled: true")
+        if self.strict and self.writer != "sync":
+            raise ValueError("audit.strict needs audit.writer: sync")
+        return self
+
+
+class ToolsConfig(_Strict):
+    """What the gateway demands of the tool list a server sends."""
+
+    pinning: ScanMode = Field(
+        default="warn",
+        description="When a tool's definition differs from the first one seen: warn logs and "
+        "audits it, block also hides the tool and refuses calls until it is accepted.",
+    )
+    pins_path: str | None = Field(
+        default=None,
+        description="SQLite file for the pins. Unset: they are kept in memory and a restart "
+        "forgets them. Use one file per MCP server.",
+    )
+    require_listed: bool = Field(
+        default=False,
+        description="Proxies: refuse a call to a tool the server has not listed yet, because "
+        "its annotations and definition are still unknown.",
+    )
+
+    _off = field_validator("pinning", mode="before")(_yaml_off)
 
 
 class TasksConfig(_Strict):
@@ -491,6 +550,7 @@ class SentinelConfig(_Strict):
     hitl: HitlConfig = Field(default_factory=HitlConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
     tasks: TasksConfig = Field(default_factory=TasksConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
     upstream: UpstreamConfig = Field(default_factory=UpstreamConfig)
 
     @model_validator(mode="after")
