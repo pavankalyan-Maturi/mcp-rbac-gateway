@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.5.0 - 2026-12-25
+
+The proxies now check what a server says about itself, not only what its tools return. Two
+defaults change what an existing setup does; they are marked **Changed**.
+
+### Tool definitions
+
+- New `tools.pinning: off | warn | block` (default `warn`). The first definition of each tool
+  is remembered. When a later `tools/list` differs in any field, `warn` logs and audits it, and
+  `block` also hides the tool and refuses calls to it until the new definition is accepted.
+- `tools.pins_path` keeps the pins in a SQLite file, so they survive a restart and are shared by
+  processes that use the file. `mcp-rbac-gateway pins` shows what changed, and `--accept NAME`
+  or `--accept-all` accepts it without a restart.
+- **Changed:** unless `pinning` is `off`, a tool pinned as destructive keeps needing approval
+  when the server drops or overrides its `destructiveHint`.
+- New `tools.require_listed` (default `false`): the proxies refuse a call to a tool the server
+  has not listed yet, because its annotations are unknown.
+- New `scanner.scan_definitions: off | warn | block` (default `warn`) looks for prompt injection
+  in the entries of `tools/list`, `resources/list`, `resources/templates/list` and
+  `prompts/list`. `block` hides the entry and refuses calls to a hidden tool.
+
+### Resources and prompts
+
+- **Changed:** the answers to `resources/read`, `resources/directory/read` and `prompts/get` are
+  scanned for prompt injection and withheld like tool results. Set `scanner.scan_resources` or
+  `scanner.scan_prompts` to `warn` or `off` to let them through. A suspicious read is audited as
+  `resource:<uri>` or `prompt:<name>`; ordinary reads are not audited.
+- Base64 `blob` contents that hold text are decoded for the scan, in tool results too. Secrets
+  inside a blob are not redacted.
+
+### Strict audit
+
+- New `audit.strict` (default `false`): a `started` row is written before each call runs, and
+  the call is refused as `blocked_audit` when that row cannot be written, in shadow mode too.
+  It covers tool calls, `tasks/update`, `tasks/cancel` and skill reads, and needs
+  `audit.writer: sync`.
+
+### Python API
+
+- `Sentinel.register_tools_async`, `check_definition`, `definition_problems`, `is_listed`,
+  `begin` and `begin_sync`; `check_call(listed_only=...)`; `check_result_async(kind=...)`;
+  `ToolPins` and `ToolPin`.
+- New `AuditDecision.STARTED` and `AuditDecision.BLOCKED_AUDIT`. The audit schema is unchanged,
+  but a gateway older than 0.5 cannot read rows that hold these two values.
+
 ## 0.4.1 - 2026-12-25
 
 Security fixes for the proxies and the scanner. Upgrading is recommended for everyone. There

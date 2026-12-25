@@ -46,6 +46,10 @@ class AuditDecision(str, Enum):
     BLOCKED_LOOP = "blocked_loop"
     """The call repeated the previous one more than ``max_consecutive_identical_calls``
     times in a row (a runaway loop). Not retryable."""
+    BLOCKED_AUDIT = "blocked_audit"
+    """``audit.strict``: the call was refused because it could not be audited."""
+    STARTED = "started"
+    """``audit.strict``: written before the call runs. The outcome is a separate row."""
 
     @property
     def is_block(self) -> bool:
@@ -56,6 +60,7 @@ class AuditDecision(str, Enum):
             AuditDecision.APPROVAL_TIMEOUT,
             AuditDecision.BLOCKED_RATE_LIMIT,
             AuditDecision.BLOCKED_LOOP,
+            AuditDecision.BLOCKED_AUDIT,
         }
 
     @property
@@ -63,11 +68,13 @@ class AuditDecision(str, Enum):
         """A block that ``enforcement_mode: shadow`` turns into a logged pass.
 
         Every automatic block counts, including ones added later; a human
-        decision (``denied_by_human``, ``approval_timeout``) never does.
+        decision (``denied_by_human``, ``approval_timeout``) or a failed strict
+        audit never does.
         """
         return self.is_block and self not in {
             AuditDecision.DENIED_BY_HUMAN,
             AuditDecision.APPROVAL_TIMEOUT,
+            AuditDecision.BLOCKED_AUDIT,
         }
 
 
@@ -179,6 +186,11 @@ _HINTS: dict[AuditDecision, tuple[bool, str]] = {
         "You have made this exact call (same tool, same arguments) too many times in a row, "
         "which looks like a runaway loop. Do not repeat it. Change your approach, or stop and "
         "report what you were trying to do.",
+    ),
+    AuditDecision.BLOCKED_AUDIT: (
+        True,
+        "The gateway cannot record calls right now, so nothing was run. You may retry later; "
+        "if it keeps failing, stop and report the problem.",
     ),
 }
 

@@ -3,9 +3,7 @@
 This guide explains how `mcp-rbac-gateway` is built and why. It is written for two readers:
 a developer who is new to the codebase, and an engineer reviewing its design.
 
-**Covers:** version 0.4.1, a security patch of 0.4.0: the 0.3.0 design plus the pluggable injection classifier, per-agent
-rate limits and loop detection, policy shadow mode, the tamper-evident audit hash chain, and
-Redis and Postgres stores for approvals and tasks. Section 6 lists what changed since 0.3.0. The package installs as
+**Covers:** version 0.5.0. Sections 6 and 7 list what changed in 0.4.0 and 0.5.0. The package installs as
 `mcp-rbac-gateway`, the Python import is `mcp_rbac_gateway`, and the CLI is
 `mcp-rbac-gateway`. Older notes may say `mcp_sentinel`. That name was dropped in 0.1.1
 because the unrelated `mcp-sentinel-cli` package installs a module with the same name. The
@@ -19,6 +17,7 @@ main class is still called `Sentinel`, and the config file is still `sentinel.ya
 4. [Test suite and quality verification](#4-test-suite-and-quality-verification)
 5. [Interview and system design cheat sheet](#5-interview-and-system-design-cheat-sheet)
 6. [What changed in 0.4.0](#6-what-changed-in-040)
+7. [What changed in 0.5.0](#7-what-changed-in-050)
 
 ---
 
@@ -108,7 +107,7 @@ and human approval for anything destructive. Section 5 covers the limits.
 
 ### The source tree
 
-All code is in `src/mcp_rbac_gateway/` (16 modules, about 8,700 lines, `mypy --strict` clean):
+All code is in `src/mcp_rbac_gateway/` (17 modules, about 9,700 lines, `mypy --strict` clean):
 
 | Module | Role |
 | --- | --- |
@@ -116,6 +115,7 @@ All code is in `src/mcp_rbac_gateway/` (16 modules, about 8,700 lines, `mypy --s
 | `policy.py` | `PolicyEngine`: flattens inheritance, decides allow / deny / require_approval for tools, methods and skills, and resolves each tool's rate and loop limits. |
 | `limiter.py` | `CallLimiter`: sliding-window rate limits and runaway-loop detection, keyed by tenant, session and agent. In memory, thread-safe. |
 | `scanner.py` | `Scanner`: redaction detectors and prompt-injection heuristics (pure functions, no I/O), the `InjectionClassifier` protocol, and `escalate()`, which sends gray-zone payloads to a plugged-in classifier. |
+| `pins.py` | `ToolPins`: the first definition of each tool, and the latest one when it differs. In memory or in a SQLite file. |
 | `hitl.py` | `ApprovalGate` (does this call need a human?), approvers (CLI, webhook, API, callback, auto), `ApprovalBroker` (waiting and deciding), router factory. |
 | `approvals.py` | `ApprovalRequest`/`ApprovalResponse` models and the `ApprovalStore` protocol with memory, SQLite, Redis and Postgres stores. |
 | `audit.py` | `AuditLog`: the SQLite audit trail, schema migrations, queries, summary, optional batched writer, and the optional hash chain with `verify_chain()`. |
@@ -126,7 +126,7 @@ All code is in `src/mcp_rbac_gateway/` (16 modules, about 8,700 lines, `mypy --s
 | `context.py` | `CallContext` and `call_context()`: tenant, session, tool-call id and trace context, carried in a context variable. |
 | `models.py` | Shared models: `PolicyDecision`, `CallVerdict`, `AuditDecision`, `Finding`, `ToolDenial`. |
 | `sync.py` | `run_sync`: runs async gateway code from sync code safely, even inside a running event loop. |
-| `cli.py` | Typer + Rich CLI: `wrap`, `serve`, `proxy-http`, `report`, `verify-audit`, `validate`, `check`, `check-policy`, `init`. |
+| `cli.py` | Typer + Rich CLI: `wrap`, `serve`, `proxy-http`, `report`, `verify-audit`, `validate`, `check`, `check-policy`, `pins`, `init`. |
 | `__init__.py` | The public API and `__version__`. |
 
 Runtime dependencies are only `pydantic`, `pyyaml`, `typer`, `rich` and `httpx`. FastAPI
@@ -357,9 +357,11 @@ knows nothing about transports. It looks at client messages and at server messag
   the gateway itself with an MCP tool error (`isError: true`), so the upstream server never
   sees it and the model gets a readable reason.
 - `tools/list` responses are filtered per agent, and each tool's annotations are cached.
-  A tool annotated `destructiveHint: true` can then require approval.
+  A tool annotated `destructiveHint: true` can then require approval. Each definition is also
+  pinned and scanned; see *What the server lists* in 2.4.
 - `tools/call` responses are redacted and scanned for injection.
-- `resources/read` and `prompts/get` responses are redacted.
+- `resources/read` and `prompts/get` responses are redacted and scanned too. A withheld one
+  becomes a JSON-RPC error.
 - JSON-RPC errors, and replies that match no request the proxy saw, are redacted and scanned
   like tool results.
 - A request without an `id`, a nested batch or (over stdio) a line that is not JSON is refused.
@@ -535,6 +537,24 @@ proxy and `Sentinel.call` use it); `check_result()` is the blocking form, throug
 `run_sync`. `check_call()` escalates arguments only when `scan_inputs_for_injection` is on
 and the call passed policy.
 
+**What the server lists.** `Sentinel.register_tools_async()` receives every `tools/list` answer.
+It scans each descriptor (`scanner.scan_definitions`), remembering the verdict by SHA-256 so a
+repeated list costs little, and hands it to `ToolPins`:
+
+- The first definition of a name is pinned. The pin row keeps the pinned and the latest
+  definition side by side, and the tool counts as changed while their hashes differ. If the
+  server goes back to the pinned definition, the tool works again.
+- `definition_problems(tool)` reads that row each time, so accepting a change from the command
+  line, or a change seen by another process on the same file, takes effect at once.
+- `visible_tools()` hides a blocked tool and `check_call()` refuses it, after policy and before
+  the argument scan. A definition the scanner blocks is never pinned as the first one.
+- A list may name a tool twice; one differing definition is enough to mark it as changed.
+- Approval asks the pin before the cached annotations, so a dropped `destructiveHint` has no
+  effect until the change is accepted.
+
+Entries of `resources/list`, `resources/templates/list` and `prompts/list` are scanned the same
+way but not pinned.
+
 Invisible zero-width and tag characters are stripped from results (`strip_invisible`) before
 redaction. Injection scoring reads every string, object keys included, both as sent and with
 invisible characters removed and compatibility forms folded (NFKC).
@@ -647,6 +667,9 @@ with the reason it would have been blocked. The columns are:
 - **Writes never block the event loop.** They run in a worker thread (`asyncio.to_thread`).
   `audit.writer: batched` goes further: a bounded queue and one writer thread insert rows in
   batches. A full queue blocks rather than drops, reads flush first, and `close()` flushes.
+- **Optionally strict.** A failed write is normally logged and the call goes on. With
+  `audit.strict`, `Sentinel.begin()` writes a `started` row before the call is forwarded and
+  turns the verdict into `blocked_audit` when it can't. Shadow mode does not soften that.
 - **A public, versioned schema.** `PRAGMA user_version` records the version (currently 4).
   Older files are migrated forward on open by adding columns, and a file from a newer
   version is refused rather than misread.
@@ -718,6 +741,7 @@ The other commands:
   denials as `deny (shadow)`.
 - `verify-audit` checks the hash chain and exits non-zero when it is broken, so it fits a
   cron job or a CI step.
+- `pins` shows changed tool definitions and accepts them.
 - `init` writes a starter config.
 
 ### 2.7 Running several replicas: what is shared and what is not
@@ -1059,7 +1083,7 @@ Python 3.13:
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Tests | `pytest -v` | **385 passed**, 0 failed, 26 skipped, about 31 s (0.4.1: 419 passed, 27 skipped) |
+| Tests | `pytest -v` | **385 passed**, 0 failed, 26 skipped, about 31 s (0.5.0: 458 passed, 27 skipped) |
 | Lint and format | `ruff check src tests examples benchmarks` and `ruff format --check` | clean |
 | Types | `mypy src` with `strict = true` | no issues in 16 source files |
 | CI | GitHub Actions | the same suite on Python 3.10, 3.11, 3.12 and 3.13, plus a job that runs the store tests against Redis 7 and Postgres 16 |
@@ -1087,6 +1111,7 @@ CI.
 | **stdio proxy integration** | `test_stdio_proxy.py` (13), `test_stdio_stateless.py` (4) | Against a real subprocess: `initialize` passthrough, per-agent `tools/list`, that a blocked call never reaches upstream, argument and output redaction, injection withheld, the approval flow, concurrent calls, and 2026-era `_meta` and tasks over stdio. |
 | **HTTP and stateless proxy integration** | `test_http_proxy.py` (10), `test_stateless_http.py` (25), `test_proxy_hooks.py` (7) | JSON and SSE modes, legacy SSE, batches, token auth, every routing-header check (missing, mismatched, base64, a smuggled tool name), `_meta` audited, task binding and poisoned task results, skill filtering and scanning, `Mcp-Param-*` headers following redaction, context and agent resolvers, fail-closed approval mounting, and dual-era dispatch. |
 | **Strict message handling** | `test_strict_proxy.py` (39) | Disguised text, malformed and ambiguous messages, unmatched replies, errors, SSE line endings, header replacement and caller checks: nothing reaches the server or the agent unchecked. |
+| **Server lists, resources and prompts** | `test_server_content.py` (39) | Pinning across restarts and processes, accepting a change, a tool listed twice, dropped hints, poisoned definitions, resources, prompts and blobs in every mode, and strict audit refusing what it cannot record. |
 | **CLI and examples** | `test_cli.py` (12), `test_examples.py` (5), `test_naming.py` (2) | `validate`, `check`, `report` (table and JSON), `init`, the LangGraph, FastAPI and multi-tenant examples end to end, and that no `mcp_sentinel` module ships. |
 | **Distributed stores** | `test_distributed_stores.py` (60, of which 26 need real servers) | Redis and Postgres approval stores (on `fakeredis`, which runs the real Lua scripts, and on a SQLite-backed psycopg pool fake): first-writer-wins `resolve()` from 8 racing threads on 4 replicas, expiry, `wait_for_change` waking on another replica's decision and only for the matching id, a broker woken with a 30 s poll interval, both for a registered request and for one submitted by a waiting call, NOTIFY sent only by the winner and only on commit, and task ownership across two replicas sharing a `RedisTaskStore` for `tasks/get`, `update` and `cancel`. Set `MCP_RBAC_GATEWAY_TEST_REDIS_URL` and `MCP_RBAC_GATEWAY_TEST_POSTGRES_DSN` to run the same tests against real servers. |
 | **Static typing** | `mypy src` (strict) | No implicit `Any`, every function typed, overloads for `on_block` return types. Not part of the pytest count. |
@@ -1294,3 +1319,13 @@ Upgrade notes (the README has the full list):
 - A scalar `rate_limit` or `max_consecutive_identical_calls` under `arguments.<tool-glob>`
   is now a limit; a mapping is still an argument constraint.
 
+
+## 7. What changed in 0.5.0
+
+| Area | 0.4.1 | 0.5.0 |
+| --- | --- | --- |
+| Tool definitions | Annotations cached, text passed through | Pinned and scanned; `tools.pinning`, `tools.pins_path`, `scanner.scan_definitions`, the `pins` command |
+| `destructiveHint` | The latest list decides | The pinned definition counts until a change is accepted |
+| Calls before `tools/list` | Forwarded, annotations unknown | `tools.require_listed` refuses them |
+| Resources and prompts | Redacted | Redacted, scanned and withheld; `scanner.scan_resources`, `scanner.scan_prompts` |
+| A failed audit write | Logged, the call runs | `audit.strict` refuses the call; `started` and `blocked_audit` |

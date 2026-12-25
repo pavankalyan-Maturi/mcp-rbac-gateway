@@ -60,3 +60,8 @@ hitl:
 
 audit:
   path: .sentinel/examples-audit.db
+  # strict: true               # refuse a call that cannot be recorded first
+
+tools:
+  pinning: block               # hide a tool whose definition changes after it was first seen
+  # pins_path: .sentinel/pins.db   # remember definitions across restarts
